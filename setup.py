@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="ioscode",
-    version="2.0.0",
+    version="2.0.1",
     description="A lightweight agentic coding CLI for iPhone/iPad (iSH) and desktop. "
                  "Pure-stdlib HTTP providers, plan/build modes, BM25 codebase search, "
                  "subagents, git tools, skills, and long-term memory.",
