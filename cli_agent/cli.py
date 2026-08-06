@@ -1,0 +1,606 @@
+"""
+cli.py
+======
+Interactive REPL for the cli-agent package.
+
+Slash commands (recognized at the prompt):
+  /help                              Show help
+  /connect <provider> <key> [base]   Save an API key (and optional base URL)
+  /provider [name]                   Show or switch provider (anthropic|openai)
+  /model [name]                      Show or switch model for current provider
+  /plan                              Switch to PLAN mode (read-only)
+  /build                             Switch to BUILD mode (read+write+exec)
+  /system on|off                     Toggle system access (write/exec tools)
+  /approve on|off                    Toggle auto-approve (skip y/N prompts)
+  /skills                            List installed skills
+  /status                            Show provider/model/mode/access/tokens
+  /clear                             Clear conversation history
+  /usage                             Print token usage so far
+  /exit | /quit                      Leave the REPL
+
+Anything else typed at the prompt is sent to the agent as a user message.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import sys
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+
+from .agent import Agent, AgentConfig, Mode
+from .config import ConfigStore, KNOWN_MODELS
+from .providers import get_provider as build_provider, list_models_for
+
+console = Console()
+app = typer.Typer(add_completion=False, help="cli-agent: agentic CLI for coding tasks.")
+
+
+HELP_TEXT = """
+[bold]cli-agent — interactive agentic REPL[/bold]
+
+[bold]Slash commands[/bold]
+  [cyan]/help[/cyan]                              Show this help
+  [cyan]/setup[/cyan]                             Run the interactive step-by-step
+                                                  configuration wizard (provider → key →
+                                                  base URL → model)
+  [cyan]/connect[/cyan] <provider> <key> [base]   Save an API key (and optional base URL).
+                                                  Any provider name is accepted —
+                                                  e.g. anthropic, openai, openrouter,
+                                                  ollama, together, groq, deepseek, custom.
+                                                  Non-Anthropic providers use the
+                                                  OpenAI-compatible API at the given base URL.
+  [cyan]/provider[/cyan] [name]                   Show or switch provider
+  [cyan]/model[/cyan] [name]                      Show or switch model for current provider
+  [cyan]/models[/cyan] [provider]                 List models offered by a provider
+                                                  (queries the provider's /v1/models
+                                                  endpoint, or returns curated list)
+  [cyan]/plan[/cyan]                              Switch to PLAN mode (read-only)
+  [cyan]/build[/cyan]                             Switch to BUILD mode (read+write+exec)
+  [cyan]/system on|off[/cyan]                     Toggle system access (write/exec tools)
+  [cyan]/approve on|off[/cyan]                    Toggle auto-approve
+  [cyan]/skills[/cyan]                            List installed skills
+  [cyan]/status[/cyan]                            Show provider/model/mode/access/tokens
+  [cyan]/clear[/cyan]                             Clear conversation history
+  [cyan]/usage[/cyan]                             Print token usage
+  [cyan]/exit[/cyan] | [cyan]/quit[/cyan]         Leave the REPL
+
+Anything else you type is sent to the agent as a user message.
+
+[bold]Activation line (inside the agent's text):[/bold]
+  [cyan]ACTIVATE_SKILL:[/cyan] <skill_name>   Load that skill's instructions into context.
+"""
+
+
+KNOWN_PROVIDERS = {
+    "anthropic": {
+        "description": "Anthropic Claude (official API)",
+        "base_url": "https://api.anthropic.com",
+        "key_hint": "sk-ant-...",
+        "key_required": True,
+    },
+    "openai": {
+        "description": "OpenAI (official API)",
+        "base_url": "https://api.openai.com/v1",
+        "key_hint": "sk-...",
+        "key_required": True,
+    },
+    "openrouter": {
+        "description": "OpenRouter (hundreds of models, one key)",
+        "base_url": "https://openrouter.ai/api/v1",
+        "key_hint": "sk-or-v1-...",
+        "key_required": True,
+    },
+    "ollama": {
+        "description": "Ollama (local, free)",
+        "base_url": "http://localhost:11434/v1",
+        "key_hint": "(none - press Enter)",
+        "key_required": False,
+    },
+    "ollama-cloud": {
+        "description": "Ollama Cloud",
+        "base_url": "https://api.ollama.com/v1",
+        "key_hint": "sk-...",
+        "key_required": True,
+    },
+    "together": {
+        "description": "Together AI",
+        "base_url": "https://api.together.xyz/v1",
+        "key_hint": "sk-...",
+        "key_required": True,
+    },
+    "groq": {
+        "description": "Groq (fast inference)",
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_hint": "gsk_...",
+        "key_required": True,
+    },
+    "deepseek": {
+        "description": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "key_hint": "sk-...",
+        "key_required": True,
+    },
+    "mistral": {
+        "description": "Mistral AI",
+        "base_url": "https://api.mistral.ai/v1",
+        "key_hint": "sk-...",
+        "key_required": True,
+    },
+    "xai": {
+        "description": "xAI (Grok)",
+        "base_url": "https://api.x.ai/v1",
+        "key_hint": "xai-...",
+        "key_required": True,
+    },
+    "custom": {
+        "description": "Any OpenAI-compatible endpoint (bring your own URL)",
+        "base_url": None,
+        "key_hint": "your key",
+        "key_required": False,
+    },
+}
+
+
+def _ask(text: str, default: Optional[str] = None, password: bool = False) -> str:
+    """Safe prompt that never returns None; falls back to default on empty/EOF."""
+    try:
+        val = Prompt.ask(text, console=console, default=default, password=password)
+    except (EOFError, KeyboardInterrupt):
+        val = None
+    return (val or default or "").strip()
+
+
+def _pick_numbered(console, prompt: str, options: list[str], allow_text: bool = True) -> str:
+    """Show a numbered list and let the user pick by number or type a value."""
+    while True:
+        raw = _ask(prompt)
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(options):
+                return options[idx - 1]
+            console.print(f"  [red]Number out of range (1-{len(options)}).[/red]")
+        elif allow_text:
+            return raw
+        else:
+            console.print(f"  [red]Pick a number from 1-{len(options)}.[/red]")
+
+
+class Session:
+    def __init__(self, workdir: str) -> None:
+        self.workdir = workdir
+        self.cfg = ConfigStore()
+        self._build_agent()
+
+    def _build_agent(self) -> None:
+        provider_name = self.cfg.settings.default_provider
+        model = self.cfg.get_model(provider_name)
+        api_key = self.cfg.get_key(provider_name)
+        base_url = self.cfg.get_base_url(provider_name)
+
+        if not api_key and not base_url:
+            console.print(
+                Panel(
+                    f"[yellow]No API key configured for [bold]{provider_name}[/bold].[/yellow]\n"
+                    f"Run:  [cyan]/setup[/cyan] or [cyan]/connect {provider_name} <your-key>[/cyan]\n"
+                    f"Or set the [cyan]{provider_name.upper()}_API_KEY[/cyan] env var.",
+                    title="Not connected",
+                    border_style="yellow",
+                )
+            )
+
+        try:
+            provider = build_provider(
+                provider=provider_name,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+            )
+        except Exception as exc:
+            console.print(f"[red]Failed to initialize provider: {exc}[/red]")
+            raise typer.Exit(code=1)
+
+        self.provider_name = provider_name
+        self.model_name = model
+        self.agent = Agent(
+            config=AgentConfig(
+                provider=provider_name,
+                model=model,
+                system_access=self.cfg.settings.system_access,
+                auto_approve=self.cfg.settings.auto_approve,
+            ),
+            workdir=self.workdir,
+            provider=provider,
+        )
+
+        self.agent.on_permission = self._ask_permission
+        self.agent.on_tool_start = self._on_tool_start
+        self.agent.on_tool_end = self._on_tool_end
+
+    def _ask_permission(self, name: str, args: dict) -> bool:
+        rendered = ", ".join(f"{k}={v!r}" for k, v in args.items() if k != "workdir")
+        if self.agent.config.auto_approve:
+            console.print(f"  [dim]auto-approved:[/dim] [bold]{name}[/bold]({rendered})")
+            return True
+        return Confirm.ask(
+            f"  [yellow]?[/yellow] Allow [bold]{name}[/bold]({rendered})?",
+            default=False,
+            console=console,
+        )
+
+    @staticmethod
+    def _on_tool_start(name: str, args: dict) -> None:
+        rendered = ", ".join(f"{k}={v!r}" for k, v in args.items() if k != "workdir")
+        console.print(f"\n  [blue]▶[/blue] [bold]{name}[/bold]({rendered})", highlight=False)
+
+    @staticmethod
+    def _on_tool_end(name: str, result: str) -> None:
+        snippet = result if len(result) <= 400 else result[:400] + "\n  …[truncated]"
+        console.print(f"  [green]✓[/green] {name} →\n{snippet}", highlight=False)
+
+    def show_status(self) -> None:
+        table = Table(show_header=False, box=None)
+        table.add_column(style="bold cyan")
+        table.add_column()
+        table.add_row("provider", self.provider_name)
+        table.add_row("model", self.model_name)
+        table.add_row("mode", self.agent.mode.value)
+        table.add_row("system access", "ON" if self.agent.config.system_access else "OFF")
+        table.add_row("auto-approve", "ON" if self.agent.config.auto_approve else "OFF")
+        table.add_row("working dir", self.workdir)
+        u = self.agent.total_usage
+        table.add_row("tokens in/out", f"{u.get('input', 0)} / {u.get('output', 0)}")
+        for prov, status in self.cfg.redacted_status().items():
+            table.add_row(f"{prov} key", status)
+        console.print(Panel(table, title="status", border_style="cyan"))
+
+    def show_skills(self) -> None:
+        names = self.agent.skills.list_names()
+        if not names:
+            console.print("[dim]No skills installed. The agent can create one with the add_skill tool.[/dim]")
+            return
+        for n in names:
+            sk = self.agent.skills.load(n)
+            if sk:
+                console.print(f"  [cyan]{n}[/cyan] — {sk.description}")
+
+    def cmd_connect(self, parts: list[str]) -> None:
+        if len(parts) < 2:
+            console.print("[red]usage:[/red] /connect <provider> <api_key> [base_url]")
+            console.print("[dim]examples:[/dim]")
+            console.print("  /connect anthropic sk-ant-...")
+            console.print("  /connect openai sk-...")
+            console.print("  /connect openrouter sk-or-... https://openrouter.ai/api/v1")
+            console.print("  /connect ollama http://localhost:11434/v1")
+            return
+        provider, key = parts[0].lower(), parts[1]
+        base_url = parts[2] if len(parts) >= 3 else None
+
+        # For non-Anthropic, non-OpenAI providers, a base_url is required
+        # (unless one is already saved or in env).
+        if provider not in ("anthropic", "openai") and not base_url:
+            existing = self.cfg.get_base_url(provider)
+            if existing:
+                base_url = existing
+            else:
+                base_url = Prompt.ask(
+                    f"  [cyan]base_url[/cyan] for [bold]{provider}[/bold] "
+                    f"(e.g. https://openrouter.ai/api/v1)",
+                    console=console,
+                ).strip() or None
+
+        self.cfg.set_key(provider, key, base_url)
+        self.cfg.set_default_provider(provider)
+        self._build_agent()
+        msg = f"[green]Connected to [bold]{provider}[/bold][/green]"
+        if base_url:
+            msg += f"\n  base_url: [dim]{base_url}[/dim]"
+        msg += f"\n  model:    [bold]{self.model_name}[/bold]"
+        console.print(msg)
+
+    def cmd_provider(self, parts: list[str]) -> None:
+        if not parts:
+            console.print(f"current: [bold]{self.provider_name}[/bold]")
+            stored = sorted(self.cfg.settings.api_keys)
+            console.print("connected providers: " + (", ".join(stored) if stored else "(none)"))
+            return
+        name = parts[0].lower()
+        if not self.cfg.get_key(name):
+            console.print(f"[yellow]No API key for {name} yet. Use /connect {name} <key> first.[/yellow]")
+        self.cfg.set_default_provider(name)
+        self._build_agent()
+        console.print(f"[green]Switched to {name} ({self.model_name})[/green]")
+
+    def cmd_models(self, parts: list[str]) -> None:
+        provider = (parts[0].lower() if parts else self.provider_name)
+        api_key = self.cfg.get_key(provider)
+        base_url = self.cfg.get_base_url(provider)
+        if not api_key:
+            console.print(f"[yellow]No API key for {provider}. Use /connect {provider} <key> first.[/yellow]")
+            return
+        console.print(f"[dim]Fetching models from [bold]{provider}[/bold]…[/dim]")
+        try:
+            models = list_models_for(provider, api_key=api_key, base_url=base_url)
+        except Exception as exc:
+            console.print(f"[red]Failed to list models:[/red] {exc}")
+            return
+        if not models:
+            console.print(f"[yellow]Provider '{provider}' returned no models.[/yellow]")
+            return
+        table = Table(title=f"{provider} models", show_lines=False, header_style="bold cyan")
+        table.add_column("#", style="dim")
+        table.add_column("model id")
+        for i, m in enumerate(models, 1):
+            marker = "  [green](current)[/green]" if m == self.cfg.get_model(provider) else ""
+            table.add_row(str(i), m + marker)
+        console.print(table)
+        console.print(f"[dim]{len(models)} model(s). Use /model <id> to switch.[/dim]")
+
+    def cmd_model(self, parts: list[str]) -> None:
+        if not parts:
+            current = self.cfg.get_model(self.provider_name)
+            console.print(f"current: [bold]{current}[/bold]")
+            known = KNOWN_MODELS.get(self.provider_name, [])
+            if known:
+                console.print("known: " + ", ".join(known))
+            return
+        model = parts[0]
+        self.cfg.set_model(self.provider_name, model)
+        self._build_agent()
+        console.print(f"[green]Model set to {model}[/green]")
+
+    def cmd_toggle(self, parts: list[str], what: str) -> None:
+        if not parts or parts[0] not in ("on", "off"):
+            console.print(f"[red]usage:[/red] /{what} on|off")
+            return
+        enabled = parts[0] == "on"
+        if what == "system":
+            self.cfg.toggle_system_access(enabled)
+            self.agent.set_system_access(enabled)
+        elif what == "approve":
+            self.cfg.toggle_auto_approve(enabled)
+            self.agent.config.auto_approve = enabled
+        console.print(f"[green]{what} access = {'ON' if enabled else 'OFF'}[/green]")
+
+    def cmd_mode(self, mode: Mode) -> None:
+        self.agent.set_mode(mode)
+        self._build_agent()
+        console.print(f"[green]Mode = {mode.value.upper()}[/green]")
+
+    def setup_wizard(self) -> None:
+        """Interactive step-by-step configuration of a provider."""
+        cfg = self.cfg
+        console.print(Panel.fit(
+            "[bold]Setup wizard[/bold]  ·  configure your AI provider step by step",
+            border_style="cyan",
+        ))
+        console.print()
+
+        # ---------- step 1: pick provider ----------
+        console.print("[bold cyan]Step 1/4 — choose your AI provider[/bold cyan]")
+        names = list(KNOWN_PROVIDERS)
+        for i, name in enumerate(names, 1):
+            info = KNOWN_PROVIDERS[name]
+            console.print(f"  [bold]{i:>2}[/bold]) [cyan]{name:<14}[/cyan] {info['description']}")
+        console.print()
+        provider = _pick_numbered(console, "  Select provider", names, allow_text=True)
+        if provider not in KNOWN_PROVIDERS:
+            console.print(f"[red]Unknown provider '{provider}'. Aborting setup.[/red]")
+            return
+        info = KNOWN_PROVIDERS[provider]
+
+        # ---------- step 2: api key ----------
+        console.print(f"\n[bold cyan]Step 2/4 — API key for [bold]{provider}[/bold][/bold cyan]")
+        existing = cfg.get_key(provider) or ""
+        if existing:
+            console.print(f"  [dim]Key already saved ({existing[:6]}...{existing[-4:]}). Press Enter to keep it.[/dim]")
+        key = _ask(f"  API key {info['key_hint']}", default=existing or None, password=True)
+        if not key and info["key_required"] and not existing:
+            console.print("[yellow]  No key entered. You can still continue — set it later with /connect.[/yellow]")
+
+        # ---------- step 3: base url ----------
+        console.print(f"\n[bold cyan]Step 3/4 — base URL for [bold]{provider}[/bold][/bold cyan]")
+        default_url = info["base_url"] or cfg.get_base_url(provider) or ""
+        hint = f" (Enter for {default_url})" if default_url else ""
+        base_url = _ask(f"  base URL{hint}", default=default_url or None) or default_url or None
+        if provider == "custom" and not base_url:
+            console.print("[red]  A base URL is required for a custom provider. Aborting setup.[/red]")
+            return
+
+        cfg.set_key(provider, key, base_url)
+        cfg.set_default_provider(provider)
+
+        # ---------- step 4: pick model ----------
+        console.print(f"\n[bold cyan]Step 4/4 — choose a model for [bold]{provider}[/bold][/bold cyan]")
+        models: list[str] = []
+        if key or provider in ("ollama",):
+            console.print("  [dim]Fetching available models…[/dim]")
+            try:
+                models = list_models_for(provider, api_key=key or None, base_url=base_url)
+            except Exception as exc:
+                console.print(f"  [yellow]Could not fetch model list: {exc}[/yellow]")
+        if not models:
+            models = list(KNOWN_MODELS.get(provider, []))
+
+        if models:
+            console.print(f"  [bold]{len(models)}[/bold] model(s) available:")
+            for i, m in enumerate(models, 1):
+                console.print(f"    [bold]{i:>2}[/bold]) [cyan]{m}[/cyan]")
+            console.print("  Or type a model id manually.")
+            model = _pick_numbered(console, "  Select model", models, allow_text=True)
+        else:
+            console.print("  [yellow]No model list available — type a model id.[/yellow]")
+            model = _ask("  Model id")
+
+        if model:
+            cfg.set_model(provider, model)
+
+        self._build_agent()
+
+        # ---------- optional: auto-approve ----------
+        if Confirm.ask("\n  [yellow]?[/yellow] Enable [bold]auto-approve[/bold] (skip permission prompts for file writes / shell)?", default=False, console=console):
+            cfg.toggle_auto_approve(True)
+            self.agent.config.auto_approve = True
+            console.print("  [green]Auto-approve ON.[/green]")
+
+        console.print(Panel(
+            f"[bold green]Setup complete![/bold green]\n"
+            f"  provider:  {provider}\n"
+            f"  base_url:  {base_url or '(provider default)'}\n"
+            f"  model:     {self.model_name}\n\n"
+            f"Type anything below to start chatting, or /status to review.",
+            border_style="green",
+        ))
+
+    def handle_command(self, line: str) -> bool:
+        """Return False to exit, True to continue."""
+        stripped = line.strip()
+        if not stripped:
+            return True
+        if not stripped.startswith("/"):
+            return None  # not a command, treat as agent input
+
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError as exc:
+            console.print(f"[red]parse error:[/red] {exc}")
+            return True
+
+        cmd = tokens[0].lower()
+        args = tokens[1:]
+
+        if cmd in ("/exit", "/quit", "/q"):
+            return False
+        if cmd in ("/help", "/h", "/?"):
+            console.print(Markdown(HELP_TEXT))
+            return True
+        if cmd == "/setup":
+            self.setup_wizard(); return True
+        if cmd == "/connect":
+            self.cmd_connect(args); return True
+        if cmd == "/provider":
+            self.cmd_provider(args); return True
+        if cmd == "/model":
+            self.cmd_model(args); return True
+        if cmd in ("/models", "/list-models"):
+            self.cmd_models(args); return True
+        if cmd == "/plan":
+            self.cmd_mode(Mode.PLAN); return True
+        if cmd == "/build":
+            self.cmd_mode(Mode.BUILD); return True
+        if cmd == "/system":
+            self.cmd_toggle(args, "system"); return True
+        if cmd == "/approve":
+            self.cmd_toggle(args, "approve"); return True
+        if cmd == "/skills":
+            self.show_skills(); return True
+        if cmd == "/status":
+            self.show_status(); return True
+        if cmd == "/clear":
+            self.agent.clear_history(); console.print("[dim]history cleared[/dim]"); return True
+        if cmd == "/usage":
+            console.print(self.agent.usage_report()); return True
+
+        console.print(f"[red]unknown command:[/red] {cmd}. Type /help.")
+        return True
+
+    def run(self) -> None:
+        console.print(Panel.fit(
+            "[bold]cli-agent[/bold]  ·  type [cyan]/help[/cyan] for commands  ·  [cyan]/exit[/cyan] to quit",
+            border_style="cyan",
+        ))
+        self.show_status()
+        console.print()
+
+        while True:
+            try:
+                line = Prompt.ask("[bold green]you[/bold green]")
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]bye.[/dim]")
+                return
+
+            verdict = self.handle_command(line)
+            if verdict is False:
+                console.print("[dim]bye.[/dim]")
+                return
+            if verdict is True:
+                continue
+
+            try:
+                console.print()
+                console.print("[bold magenta]agent[/bold magenta]")
+                self.agent.run(line)
+                console.print()
+                console.print(f"[dim]{self.agent.usage_report()}[/dim]")
+            except KeyboardInterrupt:
+                console.print("\n[yellow]interrupted[/yellow]")
+            except Exception as exc:
+                console.print(f"[red]error:[/red] {exc}")
+
+
+@app.command()
+def main(
+    workdir: Optional[str] = typer.Option(
+        None, "--workdir", "-d", help="Working directory for the agent (default: cwd)."
+    ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", "-p", help="Override default provider for this run."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override default model for this run."
+    ),
+    non_interactive: bool = typer.Option(
+        False, "--prompt", help="Run a single non-interactive prompt then exit.", is_flag=True
+    ),
+    prompt_text: Optional[str] = typer.Option(
+        None, "--text", help="Prompt text when --prompt is used."
+    ),
+) -> None:
+    """Start the cli-agent REPL."""
+    wd = os.path.abspath(workdir) if workdir else os.getcwd()
+
+    cfg = ConfigStore()
+    if provider:
+        cfg.set_default_provider(provider.lower())
+    if model:
+        cfg.set_model(cfg.settings.default_provider, model)
+
+    session = Session(workdir=wd)
+
+    has_any_key = any(
+        cfg.get_key(p) for p in set(cfg.settings.api_keys) | {"anthropic", "openai"}
+    )
+    interactive = bool(sys.stdin.isatty())
+    if not has_any_key and interactive and not non_interactive:
+        console.print("[dim]No provider configured yet — starting the setup wizard.[/dim]\n")
+        session.setup_wizard()
+
+    if non_interactive:
+        text = prompt_text
+        if text is None:
+            text = Prompt.ask("[bold green]prompt[/bold green]")
+        try:
+            session.agent.run(text)
+            console.print(f"\n[dim]{session.agent.usage_report()}[/dim]")
+        except Exception as exc:
+            console.print(f"[red]error:[/red] {exc}")
+            raise typer.Exit(code=1)
+        return
+
+    session.run()
+
+
+def entrypoint() -> None:
+    """Console-script entrypoint declared in setup.py."""
+    app()
+
+
+if __name__ == "__main__":
+    entrypoint()
