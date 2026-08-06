@@ -1,5 +1,5 @@
 """
-Smoke tests for cli-agent using a local mock HTTP server - no network,
+Smoke tests for ioscode using a local mock HTTP server - no network,
 no real API keys, no third-party test deps.
 
 Run:  python -m unittest discover -s tests
@@ -12,8 +12,8 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from cli_agent.agent import Agent, AgentConfig
-from cli_agent.providers import HttpAnthropicProvider, HttpOpenAIProvider, get_provider
+from ioscode.agent import Agent, AgentConfig
+from ioscode.providers import HttpAnthropicProvider, HttpOpenAIProvider, get_provider
 
 MODELS = ["mock-model-v1", "mock-model-v2"]
 
@@ -96,8 +96,8 @@ class SmokeTest(unittest.TestCase):
         return f"http://127.0.0.1:{self.port}/v1"
 
     def test_imports(self):
-        import cli_agent
-        self.assertTrue(cli_agent.__version__)
+        import ioscode
+        self.assertTrue(ioscode.__version__)
 
     def test_get_provider(self):
         self.assertIsInstance(get_provider("anthropic", api_key="test"), HttpAnthropicProvider)

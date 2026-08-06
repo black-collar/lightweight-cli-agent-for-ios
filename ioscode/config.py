@@ -3,7 +3,7 @@ config.py
 =========
 Persistent configuration + credential management.
 Stores provider/model preferences and API keys in
-~/.cli-agent/config.json so /provider, /model, and /connect survive
+~/.ioscode/config.json so /provider, /model, and /connect survive
 across sessions without hand-editing .env files.
 """
 
@@ -15,8 +15,20 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, Optional
 
-CONFIG_DIR = Path.home() / ".cli-agent"
+CONFIG_DIR = Path.home() / ".ioscode"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+LEGACY_CONFIG_PATH = Path.home() / ".cli-agent" / "config.json"
+
+
+def _migrate_legacy_config() -> None:
+    """Copy config from the old ~/.cli-agent dir if the new one is missing."""
+    try:
+        if CONFIG_PATH.is_file() or not LEGACY_CONFIG_PATH.is_file():
+            return
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(LEGACY_CONFIG_PATH.read_text(encoding="utf-8"))
+    except OSError:
+        pass
 
 KNOWN_MODELS = {
     "anthropic": [
@@ -50,6 +62,8 @@ class AgentSettings:
 
 class ConfigStore:
     def __init__(self, path: Optional[Path] = None) -> None:
+        if path is None:
+            _migrate_legacy_config()
         self.path = path or CONFIG_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.settings = self._load()

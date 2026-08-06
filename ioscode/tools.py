@@ -4,9 +4,11 @@ tools.py
 Built-in tool system + ToolRegistry.
 
 INBUILT ABILITIES:
-  read-only (auto-approved): read_file, list_directory, search_files
+  read-only (auto-approved): read_file, list_directory, search_files,
+    search_index, spawn_subagent, git_status, git_diff
   write/exec (require confirmation or blocked if system_access is off):
-    write_file, edit_file, run_command, install_package, add_skill
+    write_file, edit_file, run_command, install_package, add_skill,
+    git_commit
 
 All file tools are sandboxed to the configured working directory.
 """
@@ -206,6 +208,165 @@ class InstallPackageTool(Tool):
         return f"{'Installed' if ok else 'Failed to install'} '{package}'.\n{tail}"
 
 
+def _run_git(workdir: str, *args: str, timeout: int = 30) -> str:
+    """Run a git command safely (no shell) inside the working directory."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", workdir, *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError:
+        return "Error: git is not installed on this system."
+    except Exception as exc:
+        return f"Error running git: {exc}"
+    out = (result.stdout or "").rstrip()
+    err = (result.stderr or "").rstrip()
+    if result.returncode != 0:
+        detail = out or err or "not a git repository?"
+        return f"git error ({result.returncode}): {detail}"
+    if err:
+        out = (out + "\n" if out else "") + err
+    return out or "(clean)"
+
+
+PROTECTED_PARTS = (".ioscode", "__pycache__", ".venv", "venv", "node_modules")
+PROTECTED_NAMES = (".env", ".pem", ".key", "id_rsa", "id_ed25519", "config.json")
+
+
+def _is_protected(rel_path: str) -> bool:
+    low = rel_path.lower()
+    if any(part in low for part in PROTECTED_PARTS):
+        return True
+    if any(low.endswith(nm) or low.endswith(nm + ".example") for nm in PROTECTED_NAMES):
+        return True
+    return False
+
+
+class GitStatusTool(Tool):
+    name = "git_status"
+    description = ("Show git working-tree status: branch, short status, and diff stats. "
+                   "Useful before committing or to see what changed.")
+
+    def schema(self):
+        return {"type": "object", "properties": {}, "required": []}
+
+    def execute(self, workdir: str = ".") -> str:
+        branch = _run_git(workdir, "rev-parse", "--abbrev-ref", "HEAD")
+        if "error" in branch:
+            branch = "(no commits yet)"
+        status = _run_git(workdir, "status", "--short")
+        stat = _run_git(workdir, "diff", "--stat")
+        return f"branch: {branch}\nstatus:\n{status}\nunstaged diff:\n{stat}"
+
+
+class GitDiffTool(Tool):
+    name = "git_diff"
+    description = "Show the current diff (working tree vs HEAD), optionally for one path or staged changes."
+
+    def schema(self):
+        return {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Optional file path to limit the diff to."},
+            "staged": {"type": "boolean", "description": "Show staged (index) diff instead (default false)."},
+        }, "required": []}
+
+    def execute(self, path: Optional[str] = None, staged: bool = False, workdir: str = ".") -> str:
+        args = ["diff"]
+        if staged:
+            args.append("--staged")
+        if path:
+            args += ["--", path]
+        return _run_git(workdir, *args)
+
+
+class GitCommitTool(Tool):
+    name = "git_commit"
+    description = ("Stage changed files and create a git commit with the given message. "
+                   "With no paths, stages all non-sensitive changes (secrets/caches are skipped).")
+
+    write = True
+
+    def schema(self):
+        return {"type": "object", "properties": {
+            "message": {"type": "string", "description": "Commit message."},
+            "paths": {"type": "array", "items": {"type": "string"},
+                      "description": "Optional specific paths to stage (default: all safe changes)."},
+        }, "required": ["message"]}
+
+    def _stage_all(self, workdir: str) -> List[str]:
+        out = _run_git(workdir, "status", "--porcelain")
+        paths: List[str] = []
+        for line in out.splitlines():
+            raw = line[3:].strip().strip('"')
+            if not raw:
+                continue
+            raw = raw.split(" -> ")[-1]
+            if _is_protected(raw):
+                continue
+            paths.append(raw)
+        return paths
+
+    def execute(self, message: str, paths: Optional[List[str]] = None, workdir: str = ".") -> str:
+        if not message or not message.strip():
+            return "Error: a commit message is required."
+        to_stage = [p for p in (paths or []) if not _is_protected(p)]
+        if not to_stage:
+            to_stage = self._stage_all(workdir)
+        if not to_stage:
+            return "Error: nothing to stage or commit."
+        add = _run_git(workdir, "add", "--", *to_stage)
+        if add.startswith("git error"):
+            return f"Error staging: {add}"
+        commit = _run_git(workdir, "commit", "-m", message)
+        if commit.startswith("git error"):
+            return f"Error committing: {commit}"
+        return f"Committed {len(to_stage)} path(s).\n{commit}"
+
+
+class SearchIndexTool(Tool):
+    name = "search_index"
+    description = ("Ranked semantic-ish search across the whole working directory using a local "
+                   "BM25 index (faster and broader than search_files). Returns top file paths "
+                   "with matching line snippets.")
+
+    def schema(self):
+        return {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Natural-language or keyword query."},
+            "top_k": {"type": "integer", "description": "Number of results (default 8)."},
+        }, "required": ["query"]}
+
+    def execute(self, query: str, top_k: int = 8, workdir: str = ".", index=None) -> str:
+        if index is None:
+            return "Error: code index not available."
+        try:
+            hits = index.search(query, top_k=top_k)
+        except Exception as exc:
+            return f"Error searching index: {exc}"
+        if not hits:
+            return f"No matches for '{query}' in the indexed files."
+        lines = []
+        for h in hits:
+            snippet = " / ".join(h.snippet.splitlines()[:4])[:300]
+            lines.append(f"  {h.path}:{h.line}: {snippet}")
+        return "\n".join(lines)
+
+
+class SpawnSubagentTool(Tool):
+    name = "spawn_subagent"
+    description = ("Delegate a self-contained read-only research/planning task to a nested "
+                   "sub-agent and return its final report. The sub-agent may only read and "
+                   "search - it cannot modify anything.")
+
+    def schema(self):
+        return {"type": "object", "properties": {
+            "task": {"type": "string", "description": "The task for the sub-agent to complete."},
+        }, "required": ["task"]}
+
+    def execute(self, task: str, workdir: str = ".", parent_agent=None) -> str:
+        if parent_agent is None:
+            return "Error: subagent runner not available."
+        return parent_agent._run_subagent(task)
+
+
 class AddSkillTool(Tool):
     name = "add_skill"
     description = "Create a new reusable skill (a SKILL.md markdown file) loaded in future sessions."
@@ -264,14 +425,21 @@ class ToolRegistry:
 
 
 def default_tools() -> List[Tool]:
-    return [ReadFileTool(), ListDirectoryTool(), SearchFilesTool(), WriteFileTool(),
-            EditFileTool(), RunCommandTool(), InstallPackageTool(), AddSkillTool()]
+    return [ReadFileTool(), ListDirectoryTool(), SearchFilesTool(), SearchIndexTool(),
+            SpawnSubagentTool(), GitStatusTool(), GitDiffTool(), GitCommitTool(),
+            WriteFileTool(), EditFileTool(), RunCommandTool(), InstallPackageTool(),
+            AddSkillTool()]
 
 
 TOOL_CATALOG = {
     "read_file": "Read a file's contents (read-only)",
     "list_directory": "List files/folders in a directory (read-only)",
     "search_files": "Regex-search across files (read-only)",
+    "search_index": "Ranked BM25 search over the whole repo (read-only)",
+    "spawn_subagent": "Delegate a read-only task to a nested sub-agent (read-only)",
+    "git_status": "Show git status + diff stats (read-only)",
+    "git_diff": "Show the working-tree diff (read-only)",
+    "git_commit": "Stage changed files and commit them (SYSTEM ACCESS)",
     "write_file": "Create or overwrite a file (SYSTEM ACCESS)",
     "edit_file": "Find-and-replace text inside a file (SYSTEM ACCESS)",
     "run_command": "Run an arbitrary shell command (SYSTEM ACCESS)",

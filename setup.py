@@ -1,10 +1,11 @@
 from setuptools import setup, find_packages
 
 setup(
-    name="cli-agent",
-    version="1.5.0",
-    description="A full-fledged agentic CLI supporting OpenAI and Anthropic providers, "
-                 "plan/build modes, provider/model switching, and a pluggable skills system.",
+    name="ioscode",
+    version="2.0.0",
+    description="A lightweight agentic coding CLI for iPhone/iPad (iSH) and desktop. "
+                 "Pure-stdlib HTTP providers, plan/build modes, BM25 codebase search, "
+                 "subagents, git tools, skills, and long-term memory.",
     packages=find_packages(exclude=["tests", "tests.*"]),
     python_requires=">=3.10",
     install_requires=[
@@ -13,7 +14,7 @@ setup(
     ],
     entry_points={
         "console_scripts": [
-            "cli-agent=cli_agent.cli:entrypoint",
+            "ioscode=ioscode.cli:entrypoint",
         ],
     },
 )

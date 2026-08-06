@@ -1,10 +1,11 @@
-# cli-agent
+# ioscode
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Dependencies](https://img.shields.io/badge/deps-2%20pure--python%20packages-brightgreen)
+![CI](https://github.com/black-collar/ioscode/actions/workflows/ci.yml/badge.svg)
 
-**cli-agent** is a lightweight, self-contained agentic coding CLI that talks to **Anthropic**, **OpenAI**, or **any OpenAI-compatible endpoint** (OpenRouter, Ollama Cloud, Ollama, Together, Groq, DeepSeek, xAI, Mistral, or a fully custom URL). It runs an autonomous plan/build loop with real tool use — reading, writing, editing files, running shell commands, and installing packages — all from your terminal.
+**ioscode** is a lightweight, self-contained agentic coding CLI that talks to **Anthropic**, **OpenAI**, or **any OpenAI-compatible endpoint** (OpenRouter, Ollama Cloud, Ollama, Together, Groq, DeepSeek, xAI, Mistral, or a fully custom URL). It runs an autonomous plan/build loop with real tool use — reading, writing, editing files, running shell commands, installing packages, querying git, spawning sub-agents, and recalling past sessions — all from your terminal.
 
 Its biggest strength: **zero binary dependencies**. Every API call uses the Python standard library (`urllib`), so it installs and runs **out of the box on iPhone/iPad via the iSH app** — no SDK wheels, no Rust compilation, no fuss.
 
@@ -23,6 +24,9 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 - [Example session](#example-session)
 - [Modes & permissions](#modes--permissions)
 - [Built-in tools](#built-in-tools)
+- [Codebase search](#codebase-search)
+- [Sub-agents](#sub-agents)
+- [Long-term memory](#long-term-memory)
 - [Skills system](#skills-system)
 - [Config & security](#config--security)
 - [Non-interactive mode](#non-interactive-mode)
@@ -37,13 +41,18 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 
 - **Any provider** — Anthropic, OpenAI, or any OpenAI-compatible endpoint. Switch mid-session.
 - **Live model listing** — `/models` queries a provider's API for its available models.
+- **Local codebase index** — a pure-Python BM25 index over your repo gives the agent fast, ranked file search and auto-injects relevant snippets into context.
+- **Git awareness** — inspect status/diff and stage + commit with permission-gated tools.
+- **Sub-agent delegation** — spawn nested read-only agents to research tasks and report back.
+- **Parallel tool calls** — independent read-only tools run in threads in the same turn.
+- **Long-term memory** — past turns persist to disk and are recalled in future sessions.
 - **Plan / Build modes** — plan first (read-only), then build (full access).
 - **Permission gating** — every write/exec action asks for approval, or `/approve on` to auto-accept.
 - **Path sandbox** — file tools can never escape your working directory.
 - **Skills system** — teach the agent reusable procedures it saves and re-loads later.
-- **Persistent config** — provider, model, and keys survive restarts in `~/.cli-agent/config.json`.
+- **Persistent config** — provider, model, and keys survive restarts in `~/.ioscode/config.json`.
 - **Interactive setup wizard** — `/setup` walks you through provider → key → URL → model step by step.
-- **Rich + Typer UI** — colored prompts, status panels, and live tool-call traces.
+- **Colored ASCII wordmark** — `ioscode` renders a figlet-style banner on launch.
 - **Runs on iOS/iPad** — pure-Python, no binary wheels required.
 
 ## Requirements
@@ -57,13 +66,13 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 ### Desktop
 
 ```bash
-git clone https://github.com/black-collar/lightweight-cli-agent-for-ios.git
-cd lightweight-cli-agent-for-ios
+git clone https://github.com/black-collar/ioscode.git
+cd ioscode
 pip install -r requirements.txt
 pip install -e .
 ```
 
-This registers the `cli-agent` command. If your system blocks pip with
+This registers the `ioscode` command. If your system blocks pip with
 `externally-managed-environment`, add `--break-system-packages`.
 
 ### iPhone & iPad (iSH)
@@ -72,11 +81,11 @@ Install the [iSH app](https://apps.apple.com/app/ish-shell/id1435099001), open a
 
 ```sh
 apk add python3 py3-pip
-git clone https://github.com/black-collar/lightweight-cli-agent-for-ios.git
-cd lightweight-cli-agent-for-ios
+git clone https://github.com/black-collar/ioscode.git
+cd ioscode
 pip install -r requirements.txt
 pip install .
-cli-agent
+ioscode
 ```
 
 That's it — no binary wheels, so both the 32-bit and 64-bit iSH builds work.
@@ -84,7 +93,7 @@ That's it — no binary wheels, so both the 32-bit and 64-bit iSH builds work.
 ## Quick start
 
 ```bash
-cli-agent
+ioscode
 ```
 
 On the first run with nothing configured, the **setup wizard starts automatically**:
@@ -118,7 +127,8 @@ you: create a folder called myproject and build a Flask todo app inside it
 | `/system on\|off` | Enable/disable write + exec tools globally |
 | `/approve on\|off` | Auto-accept tool permission prompts |
 | `/skills` | List installed skills |
-| `/status` | Show provider, model, mode, access, keys, tokens |
+| `/memory` | Show / search (`/memory search <q>`) / clear (`/memory clear`) long-term memory |
+| `/status` | Show provider, model, mode, access, keys, tokens, index, memory |
 | `/clear` | Reset conversation history |
 | `/usage` | Print cumulative token usage |
 | `/exit` / `/quit` | Leave the REPL |
@@ -157,7 +167,13 @@ List what a provider offers, then switch to one:
 ## Example session
 
 ```
-$ cli-agent
+$ ioscode
+
+  _                         _
+ (_) ___  ___  ___ ___   __| | ___
+ | |/ _ \/ __|/ __/ _ \ / _` |/ _ \
+ | | (_) \__ \ (_| (_) | (_| |  __/
+ |_|\___/|___/\___\___/ \__,_|\___|
 
 you: /setup
      → pick 3 (openrouter), paste key, accept default URL, pick a model
@@ -190,6 +206,11 @@ Done. Saved as fib.py and verified it runs.
 | `read_file` | read | Read a text file |
 | `list_directory` | read | List a directory |
 | `search_files` | read | Regex search across files |
+| `search_index` | read | Ranked BM25 search across the whole repo |
+| `spawn_subagent` | read | Delegate a read-only task to a nested sub-agent |
+| `git_status` | read | Show branch, status, diff stats |
+| `git_diff` | read | Show the working-tree diff |
+| `git_commit` | write | Stage changed files and commit |
 | `write_file` | write | Create or overwrite a file (creates parent dirs) |
 | `edit_file` | write | Find-and-replace text |
 | `run_command` | write | Run a shell command (120 s timeout) |
@@ -197,6 +218,35 @@ Done. Saved as fib.py and verified it runs.
 | `add_skill` | write | Save a reusable SKILL.md |
 
 All file tools are **sandboxed** to the working directory — paths that escape it are rejected.
+
+## Codebase search
+
+On the first task, ioscode builds a lightweight **BM25 inverted index** of your working
+directory in pure Python (no embeddings, no binaries). It then:
+
+1. Auto-injects the top-matching file snippets into context so it finds relevant code
+   without reading every file — which keeps large repos inside the context window.
+2. Exposes the `search_index` tool so the agent can run ranked queries on demand.
+
+Binary files, caches, `.git`, virtualenvs, and `.ioscode/` are skipped automatically.
+
+## Sub-agents
+
+The `spawn_subagent` tool lets the main agent delegate a self-contained research or planning
+task to a **nested, read-only agent** (max nesting depth 2) and receive its report. Sub-agents
+can explore and search but can never modify anything.
+
+## Long-term memory
+
+Every completed turn is saved to `~/.ioscode/memory/memory.jsonl`. On later turns, the BM25
+scorer recalls the most relevant past sessions and injects them into context, so a new session
+remembers what you built before. Manage it with `/memory`:
+
+```
+/memory               → show recent saved turns
+/memory search <q>    → find matching past sessions
+/memory clear         → wipe memory
+```
 
 ## Skills system
 
@@ -207,20 +257,23 @@ with the `add_skill` tool and activate it later by emitting this exact line in i
 ACTIVATE_SKILL: <skill_name>
 ```
 
-Skills are stored in `~/.cli-agent/skills/<name>/SKILL.md` and surface in future sessions.
+Skills are stored in `~/.ioscode/skills/<name>/SKILL.md` and surface in future sessions.
 
 ## Config & security
 
-- Config (provider, model, keys, base URLs, toggles) lives in **`~/.cli-agent/config.json`**.
+- Config (provider, model, keys, base URLs, toggles) lives in **`~/.ioscode/config.json`**
+  (auto-migrated from the legacy `~/.cli-agent/` location on first run).
 - The file is written with **`chmod 600`** (owner-only read/write).
 - Keys can also come from environment variables and are **never** written to your project or git history.
-- `.gitignore` excludes `~/.cli-agent/`, caches, and build artifacts so secrets stay local.
+- `.gitignore` excludes `~/.ioscode/`, caches, and build artifacts so secrets stay local.
+- `git_commit` auto-stages changes **except** secrets and caches (`.env`, keys, `.ioscode/`,
+  `__pycache__/`, `node_modules/`, …).
 
 ## Non-interactive mode
 
 ```bash
-cli-agent --prompt --text "summarize README.md"
-cli-agent -d /path/to/project --prompt --text "add tests for tools.py"
+ioscode --prompt --text "summarize README.md"
+ioscode -d /path/to/project --prompt --text "add tests for tools.py"
 ```
 
 Run a single task and exit — useful for scripts and shortcuts.
@@ -247,14 +300,19 @@ Run a single task and exit — useful for scripts and shortcuts.
 ## Project layout
 
 ```
-cli_agent/
-  __init__.py     public API exports
-  agent.py        agentic loop, PLAN/BUILD modes, permissions
+ioscode/
+  __init__.py     public API exports, version
+  agent.py        agentic loop, PLAN/BUILD modes, sub-agents, parallel tools
   providers.py    pure-stdlib HTTP providers (OpenAI-compatible + Anthropic)
-  tools.py        tool registry + 8 built-in tools
+  tools.py        tool registry + 13 built-in tools (incl. git, index, subagent)
+  index.py        BM25 codebase index (pure Python)
+  memory.py       long-term memory store (~/.ioscode/memory/)
   skills.py       SKILL.md loader/manager
-  config.py       ~/.cli-agent/config.json
-  cli.py          Typer REPL, /setup wizard, slash commands
+  config.py       ~/.ioscode/config.json
+  cli.py          Typer REPL, ASCII banner, /setup wizard, slash commands
+tests/
+  test_smoke.py   offline mock-server tests (providers + agent loop)
+  test_features.py tests for index, memory, git tools, sub-agents, parallelism
 requirements.txt
 setup.py
 LICENSE

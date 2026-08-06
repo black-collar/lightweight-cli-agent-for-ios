@@ -2,7 +2,7 @@
 skills.py
 =========
 Dynamic skill system. A skill is a markdown file (SKILL.md) stored under
-~/.cli-agent/skills/<name>/SKILL.md, lazily injected into context only
+~/.ioscode/skills/<name>/SKILL.md, lazily injected into context only
 when activated.
 """
 
@@ -13,7 +13,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
-SKILLS_DIR = Path.home() / ".cli-agent" / "skills"
+SKILLS_DIR = Path.home() / ".ioscode" / "skills"
+LEGACY_SKILLS_DIR = Path.home() / ".cli-agent" / "skills"
+
+
+def _migrate_legacy_skills() -> None:
+    """Copy skills from the old ~/.cli-agent/skills dir if missing."""
+    try:
+        if not LEGACY_SKILLS_DIR.is_dir() or SKILLS_DIR.is_dir():
+            return
+        import shutil
+        shutil.copytree(LEGACY_SKILLS_DIR, SKILLS_DIR)
+    except OSError:
+        pass
 
 
 @dataclass
@@ -33,6 +45,8 @@ class Skill:
 class SkillManager:
     def __init__(self, skills_dir: Optional[Path] = None) -> None:
         self.dir = Path(skills_dir) if skills_dir else SKILLS_DIR
+        if skills_dir is None:
+            _migrate_legacy_skills()
         self.dir.mkdir(parents=True, exist_ok=True)
         self._cache: Dict[str, Skill] = {}
 

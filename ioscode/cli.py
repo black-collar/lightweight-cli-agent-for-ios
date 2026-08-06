@@ -1,7 +1,7 @@
 """
 cli.py
 ======
-Interactive REPL for the cli-agent package.
+Interactive REPL for the ioscode package.
 
 Slash commands (recognized at the prompt):
   /help                              Show help
@@ -13,6 +13,7 @@ Slash commands (recognized at the prompt):
   /system on|off                     Toggle system access (write/exec tools)
   /approve on|off                    Toggle auto-approve (skip y/N prompts)
   /skills                            List installed skills
+  /memory                            Show / search / clear long-term memory
   /status                            Show provider/model/mode/access/tokens
   /clear                             Clear conversation history
   /usage                             Print token usage so far
@@ -37,14 +38,36 @@ from rich.table import Table
 
 from .agent import Agent, AgentConfig, Mode
 from .config import ConfigStore, KNOWN_MODELS
+from .memory import MemoryStore
 from .providers import get_provider as build_provider, list_models_for
+from . import __version__
 
 console = Console()
-app = typer.Typer(add_completion=False, help="cli-agent: agentic CLI for coding tasks.")
+app = typer.Typer(add_completion=False, help="ioscode: agentic coding CLI for iOS/iPad and desktop.")
+
+
+ASCII_LOGO = r""" _                         _      
+(_) ___  ___  ___ ___   __| | ___ 
+| |/ _ \/ __|/ __/ _ \ / _` |/ _ \
+| | (_) \__ \ (_| (_) | (_| |  __/
+|_|\___/|___/\___\___/ \__,_|\___|
+                                  """
+
+
+def print_banner() -> None:
+    """Render the ioscode wordmark in color."""
+    lines = ASCII_LOGO.rstrip("\n").splitlines()
+    for i, line in enumerate(lines):
+        if i == 0:
+            console.print(line, style="bold bright_cyan")
+        else:
+            console.print(line, style="cyan")
+    console.print(f"[dim]ioscode {__version__}  ·  agentic coding CLI for iOS/iPad (iSH) & desktop[/dim]")
+    console.print()
 
 
 HELP_TEXT = """
-[bold]cli-agent — interactive agentic REPL[/bold]
+[bold]ioscode — interactive agentic REPL[/bold]
 
 [bold]Slash commands[/bold]
   [cyan]/help[/cyan]                              Show this help
@@ -67,6 +90,9 @@ HELP_TEXT = """
   [cyan]/system on|off[/cyan]                     Toggle system access (write/exec tools)
   [cyan]/approve on|off[/cyan]                    Toggle auto-approve
   [cyan]/skills[/cyan]                            List installed skills
+  [cyan]/memory[/cyan]                            Show past turns, search memory
+                                                  (/memory search <query>),
+                                                  or clear (/memory clear)
   [cyan]/status[/cyan]                            Show provider/model/mode/access/tokens
   [cyan]/clear[/cyan]                             Clear conversation history
   [cyan]/usage[/cyan]                             Print token usage
@@ -209,6 +235,7 @@ class Session:
 
         self.provider_name = provider_name
         self.model_name = model
+        self.memory = MemoryStore()
         self.agent = Agent(
             config=AgentConfig(
                 provider=provider_name,
@@ -218,6 +245,7 @@ class Session:
             ),
             workdir=self.workdir,
             provider=provider,
+            memory=self.memory,
         )
 
         self.agent.on_permission = self._ask_permission
@@ -257,6 +285,9 @@ class Session:
         table.add_row("working dir", self.workdir)
         u = self.agent.total_usage
         table.add_row("tokens in/out", f"{u.get('input', 0)} / {u.get('output', 0)}")
+        if self.agent.code_index is not None:
+            table.add_row("code index", self.agent.code_index.status())
+        table.add_row("memory", f"{self.memory.count()} past turns saved")
         for prov, status in self.cfg.redacted_status().items():
             table.add_row(f"{prov} key", status)
         console.print(Panel(table, title="status", border_style="cyan"))
@@ -270,6 +301,29 @@ class Session:
             sk = self.agent.skills.load(n)
             if sk:
                 console.print(f"  [cyan]{n}[/cyan] — {sk.description}")
+
+    def cmd_memory(self, parts: list[str]) -> None:
+        sub = parts[0].lower() if parts else "show"
+        if sub == "clear":
+            self.memory.clear()
+            console.print("[green]Memory cleared.[/green]")
+            return
+        if sub == "search" and len(parts) >= 2:
+            query = " ".join(parts[1:])
+            hits = self.memory.search(query, top_k=4, workdir=self.workdir)
+            if not hits:
+                console.print("[dim]No matching past sessions.[/dim]")
+                return
+            for e in hits:
+                console.print(f"  [cyan][{e.get('ts', '?')}][/cyan] {e.get('query', '')[:120]}")
+                resp = e.get("response", "").replace("\n", " ")[:200]
+                console.print(f"    [dim]→ {resp}[/dim]")
+            return
+        total = self.memory.count()
+        console.print(f"[bold]{total}[/bold] past turns saved (workdir: [cyan]{self.workdir}[/cyan])")
+        for e in self.memory.recent(3):
+            console.print(f"  [cyan][{e.get('ts', '?')}][/cyan] {e.get('query', '')[:120]}")
+        console.print("[dim]usage: /memory | /memory search <query> | /memory clear[/dim]")
 
     def cmd_connect(self, parts: list[str]) -> None:
         if len(parts) < 2:
@@ -501,6 +555,8 @@ class Session:
             self.cmd_toggle(args, "approve"); return True
         if cmd == "/skills":
             self.show_skills(); return True
+        if cmd == "/memory":
+            self.cmd_memory(args); return True
         if cmd == "/status":
             self.show_status(); return True
         if cmd == "/clear":
@@ -512,10 +568,7 @@ class Session:
         return True
 
     def run(self) -> None:
-        console.print(Panel.fit(
-            "[bold]cli-agent[/bold]  ·  type [cyan]/help[/cyan] for commands  ·  [cyan]/exit[/cyan] to quit",
-            border_style="cyan",
-        ))
+        print_banner()
         self.show_status()
         console.print()
 
@@ -563,7 +616,7 @@ def main(
         None, "--text", help="Prompt text when --prompt is used."
     ),
 ) -> None:
-    """Start the cli-agent REPL."""
+    """Start the ioscode REPL."""
     wd = os.path.abspath(workdir) if workdir else os.getcwd()
 
     cfg = ConfigStore()
