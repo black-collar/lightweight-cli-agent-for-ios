@@ -10,9 +10,89 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+
+STATUS_HINTS = {
+    400: "The provider rejected the request as invalid. This usually means a model id it "
+         "doesn't recognize or a malformed setting.",
+    401: "Your API key was rejected — it is likely wrong, expired, or revoked.",
+    403: "Access was denied. The model or your plan needs a paid subscription, or your key "
+         "does not have permission for this model.",
+    404: "The provider could not find what you asked for — usually a wrong base URL or a "
+         "model id that does not exist.",
+    408: "The request timed out because the provider took too long to respond.",
+    429: "You have hit a usage limit — the free-tier quota, a per-session cap, or a rate "
+         "limit. Wait a bit and try again, or upgrade your plan.",
+}
+DEFAULT_HINT = ("The provider returned an unexpected response. Check your base URL and model "
+                "with /status and /models.")
+
+NEXT_STEPS = {
+    400: "Run /models and pick a model id the provider actually lists, then /model <id>.",
+    401: "Run /connect <provider> <your-key> and make sure the key is correct with no extra spaces.",
+    403: "Try another model with /models then /model <id>, or check the plan on your provider's site.",
+    404: "Check your base URL and model with /status and /models. Fix it with "
+         "/connect <provider> <key> <base-url>.",
+    408: "Retry the request, or switch to a faster model with /model <id>.",
+    429: "Wait a bit and retry. If it says 'session usage limit', start fresh with /clear and try again.",
+}
+DEFAULT_NEXT_STEP = "Run /status to review your settings, then retry."
+
+
+def friendly_hint(status: int) -> str:
+    if status >= 500:
+        return ("The provider's servers hit an internal error. This is on their side — "
+                "wait a minute and try again.")
+    return STATUS_HINTS.get(status, DEFAULT_HINT)
+
+
+def friendly_next_step(status: int) -> str:
+    if status >= 500:
+        return "Wait a minute and retry. If it keeps failing, it's a provider outage."
+    return NEXT_STEPS.get(status, DEFAULT_NEXT_STEP)
+
+
+def _parse_error_message(detail: str) -> str:
+    """Pull the human-readable message out of common provider error bodies."""
+    detail = (detail or "").strip()
+    if not detail:
+        return ""
+    try:
+        data = json.loads(detail)
+    except json.JSONDecodeError:
+        return detail[:300]
+    err = data.get("error")
+    if isinstance(err, str):
+        return err[:300]
+    if isinstance(err, dict):
+        for key in ("message", "msg", "detail", "code", "type"):
+            if err.get(key):
+                return str(err[key])[:300]
+    if data.get("message"):
+        return str(data["message"])[:300]
+    return detail[:300]
+
+
+class ProviderError(RuntimeError):
+    """A classified provider failure: HTTP status + the provider's own message."""
+
+    def __init__(self, status: int, message: str = "", url: str = ""):
+        self.status = status
+        self.provider_message = message
+        self.url = url
+        super().__init__(f"HTTP {status}: {message}")
+
+    @property
+    def hint(self) -> str:
+        return friendly_hint(self.status)
+
+    @property
+    def next_step(self) -> str:
+        return friendly_next_step(self.status)
 
 
 @dataclass
@@ -89,7 +169,7 @@ class _HttpMixin:
                 if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("location"):
                     redirects += 1
                     if redirects > 5:
-                        raise RuntimeError(f"Too many redirects from {url}")
+                        raise ProviderError(502, "Too many redirects.", url)
                     # follow the redirect ourselves so Authorization survives
                     # cross-host hops (urllib drops it for security)
                     target = urljoin(url, exc.headers["location"])
@@ -97,9 +177,18 @@ class _HttpMixin:
                     url = target
                     continue
                 detail = exc.read().decode("utf-8", "replace")[:800]
-                raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}")
+                raise ProviderError(
+                    status=exc.code,
+                    message=_parse_error_message(detail),
+                    url=url,
+                )
+            except (socket.timeout, TimeoutError):
+                raise ProviderError(408, "The request timed out.", url)
             except Exception as exc:
-                raise RuntimeError(f"Request to {url} failed: {exc}")
+                reason = getattr(exc, "reason", None)
+                if isinstance(reason, (socket.timeout, TimeoutError)):
+                    raise ProviderError(408, "The request timed out.", url)
+                raise ProviderError(502, f"Request to {url} failed: {exc}", url)
         text = raw.decode("utf-8", "replace")
         try:
             return json.loads(text)

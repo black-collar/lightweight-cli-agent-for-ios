@@ -15,7 +15,7 @@ from ioscode.agent import Agent, AgentConfig, Mode
 from ioscode.index import CodeIndex
 from ioscode.memory import MemoryStore
 from ioscode.providers import LLMResponse, ToolCall
-from ioscode.providers import HttpOpenAIProvider
+from ioscode.providers import HttpOpenAIProvider, ProviderError, _parse_error_message
 from ioscode.tools import (
     GitCommitTool, GitStatusTool, SearchIndexTool, ToolRegistry, default_tools,
 )
@@ -210,6 +210,27 @@ class ParallelToolTest(unittest.TestCase):
             agent.run("write two files")
             self.assertTrue(Path(wd, "x.txt").is_file())
             self.assertTrue(Path(wd, "y.txt").is_file())
+
+
+class ProviderErrorTest(unittest.TestCase):
+    def test_parse_and_classify(self):
+        err = ProviderError(
+            429, _parse_error_message('{"error": {"message": "session usage limit reached"}}'))
+        self.assertEqual(err.provider_message, "session usage limit reached")
+        self.assertIn("usage limit", err.hint)
+        self.assertIn("wait", err.next_step.lower())
+
+    def test_message_shapes(self):
+        self.assertEqual(_parse_error_message("plain text"), "plain text")
+        self.assertEqual(_parse_error_message('{"error": "oops"}'), "oops")
+        self.assertEqual(_parse_error_message('{"message": "hi"}'), "hi")
+        self.assertEqual(_parse_error_message('{"error": {"type": "no"} }'), "no")
+
+    def test_hints_for_common_codes(self):
+        self.assertIn("subscription", ProviderError(403).hint)
+        self.assertIn("key", ProviderError(401).hint)
+        self.assertIn("servers", ProviderError(502).hint)
+        self.assertEqual(ProviderError(403).status, 403)
 
 
 if __name__ == "__main__":

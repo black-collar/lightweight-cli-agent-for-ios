@@ -39,7 +39,7 @@ from rich.table import Table
 from .agent import Agent, AgentConfig, Mode
 from .config import ConfigStore, KNOWN_MODELS
 from .memory import MemoryStore
-from .providers import get_provider as build_provider, list_models_for
+from .providers import ProviderError, get_provider as build_provider, list_models_for
 from . import __version__
 
 console = Console()
@@ -52,6 +52,33 @@ ASCII_LOGO = r""" _                         _
 | | (_) \__ \ (_| (_) | (_| |  __/
 |_|\___/|___/\___\___/ \__,_|\___|
                                   """
+
+
+def _friendly_error(exc: Exception) -> None:
+    """Render provider failures as a clean, human-readable panel."""
+    if not isinstance(exc, ProviderError):
+        console.print(f"[red]error:[/red] {exc}")
+        return
+
+    titles = {
+        400: "Bad request",
+        401: "API key not accepted",
+        403: "Access denied",
+        404: "Not found",
+        408: "Request timed out",
+        429: "Usage limit reached",
+    }
+    title = titles.get(exc.status, "Provider error" if exc.status >= 500 else f"Error {exc.status}")
+
+    grid = Table(show_header=False, box=None, padding=(0, 1))
+    grid.add_column(style="bold cyan", justify="right", min_width=10)
+    grid.add_column()
+    grid.add_row("what", exc.hint)
+    if exc.provider_message:
+        grid.add_row("provider", f"[dim]{exc.provider_message}[/dim]")
+    grid.add_row("try", exc.next_step)
+    console.print(Panel(grid, title=f"[bold yellow]{title}[/bold yellow]",
+                        border_style="yellow", padding=(0, 1)))
 
 
 def print_banner() -> None:
@@ -383,7 +410,7 @@ class Session:
         try:
             models = list_models_for(provider, api_key=api_key, base_url=base_url)
         except Exception as exc:
-            console.print(f"[red]Failed to list models:[/red] {exc}")
+            _friendly_error(exc)
             return
         if not models:
             console.print(f"[yellow]Provider '{provider}' returned no models.[/yellow]")
@@ -479,7 +506,10 @@ class Session:
             try:
                 models = list_models_for(provider, api_key=key or None, base_url=base_url)
             except Exception as exc:
-                console.print(f"  [yellow]Could not fetch model list: {exc}[/yellow]")
+                if isinstance(exc, ProviderError):
+                    _friendly_error(exc)
+                else:
+                    console.print(f"  [yellow]Could not fetch model list: {exc}[/yellow]")
         if not models:
             models = list(KNOWN_MODELS.get(provider, []))
 
@@ -595,7 +625,7 @@ class Session:
             except KeyboardInterrupt:
                 console.print("\n[yellow]interrupted[/yellow]")
             except Exception as exc:
-                console.print(f"[red]error:[/red] {exc}")
+                _friendly_error(exc)
 
 
 @app.command()
@@ -649,7 +679,7 @@ def main(
             session.agent.run(text)
             console.print(f"\n[dim]{session.agent.usage_report()}[/dim]")
         except Exception as exc:
-            console.print(f"[red]error:[/red] {exc}")
+            _friendly_error(exc)
             raise typer.Exit(code=1)
         return
 
