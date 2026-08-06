@@ -615,8 +615,14 @@ def main(
     prompt_text: Optional[str] = typer.Option(
         None, "--text", help="Prompt text when --prompt is used."
     ),
+    show_version: bool = typer.Option(
+        False, "--version", help="Print version and exit.", is_flag=True
+    ),
 ) -> None:
     """Start the ioscode REPL."""
+    if show_version:
+        console.print(f"ioscode {__version__}")
+        raise typer.Exit()
     wd = os.path.abspath(workdir) if workdir else os.getcwd()
 
     cfg = ConfigStore()
