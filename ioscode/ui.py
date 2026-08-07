@@ -19,13 +19,39 @@ Supported keys:
   Ctrl+D                exit (on an empty line)
 
 When stdin is not a tty it falls back to plain input().
+
+Note: cursor-positioning sequences are written straight to stdout and
+never through rich's Console, because rich strips leading ``\\r`` and
+re-interprets ``[...]`` as markup — which breaks the redraw and mangles
+typed text like "[red]".
 """
 
 from __future__ import annotations
 
 import os
 import sys
+from io import StringIO
 from typing import Callable, List, Optional
+
+
+def _styled_prompt(prompt: str, console) -> str:
+    """Render the rich-markup prompt to a plain ANSI string, once."""
+    if not console.color_system:
+        import re as _re
+        return _re.sub(r"\[/?[a-zA-Z0-9 #_+.-]*\]", "", prompt)
+    buf = StringIO()
+    from rich.console import Console
+
+    sub = Console(
+        file=buf,
+        force_terminal=True,
+        color_system=console.color_system,
+        highlight=False,
+        width=console.width,
+        legacy_windows=getattr(console, "legacy_windows", False),
+    )
+    sub.print(prompt, end="", highlight=False)
+    return buf.getvalue()
 
 
 def read_line(
@@ -49,16 +75,15 @@ def read_line(
     cur = 0
     hist = list(history or [])
     hidx = len(hist)
+    sprompt = _styled_prompt(prompt, console)
 
     def render() -> None:
         line = "".join(buf)
-        console.print(f"\r{prompt}{line}\x1b[K", end="", highlight=False)
+        sys.stdout.write(f"\r{sprompt}{line}\x1b[K")
         back = len(line) - cur
         if back > 0:
-            console.print(f"\x1b[{back}D", end="", highlight=False)
-
-    def submit() -> str:
-        return "".join(buf)
+            sys.stdout.write(f"\x1b[{back}D")
+        sys.stdout.flush()
 
     def read_byte() -> Optional[bytes]:
         b = os.read(fd, 1)
@@ -77,16 +102,19 @@ def read_line(
                 break
             if c == 0x03:                    # Ctrl+C
                 raise KeyboardInterrupt
-            if c == 0x04 and not buf:        # Ctrl+D on empty line
-                raise EOFError
+            if c == 0x04:                    # Ctrl+D -> exit (empty line), else ignore
+                if not buf:
+                    raise EOFError
+                continue
             if c == 0x0F:                    # Ctrl+O -> verbose toggle
-                console.print()
+                sys.stdout.write("\n")
                 if on_ctrl_o is not None:
                     on_ctrl_o()
                 render()
                 continue
             if c == 0x0C:                    # Ctrl+L -> clear screen
-                console.print("\x1b[2J\x1b[H", end="", highlight=False)
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
                 render()
                 continue
             if c == 0x15:                    # Ctrl+U -> clear line
@@ -139,6 +167,9 @@ def read_line(
                         break
                 continue
 
+            if c < 0x20:                   # any other control char: ignore
+                continue
+
             # printable character (ASCII or UTF-8)
             if c >= 0x80:
                 rest = b""
@@ -162,7 +193,8 @@ def read_line(
             cur += 1
             render()
 
-        return submit()
+        return "".join(buf)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        console.print()
+        sys.stdout.write("\n")
+        sys.stdout.flush()

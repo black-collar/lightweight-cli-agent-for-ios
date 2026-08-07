@@ -73,13 +73,14 @@ class SkillManager:
         return m.group(1).strip() if m else None
 
     def load(self, name: str) -> Optional[Skill]:
-        if name in self._cache:
-            return self._cache[name]
-        skill_path = self.dir / name / "SKILL.md"
+        safe = re.sub(r"[^a-z0-9_-]", "_", (name or "").lower().strip())
+        if safe in self._cache:
+            return self._cache[safe]
+        skill_path = self.dir / safe / "SKILL.md"
         if not skill_path.is_file():
             return None
         skill = self._parse_skill(skill_path)
-        self._cache[name] = skill
+        self._cache[safe] = skill
         return skill
 
     def list_skills(self) -> List[Skill]:

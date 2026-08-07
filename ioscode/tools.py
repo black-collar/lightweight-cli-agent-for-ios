@@ -18,10 +18,13 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .index import BINARY_EXTS, EXCLUDE_DIRS
 
 
 class Tool(ABC):
@@ -99,13 +102,19 @@ class SearchFilesTool(Tool):
     def execute(self, pattern: str, path: str = ".", glob: str = "*", workdir: str = ".") -> str:
         dp = self._safe_path(workdir, path)
         base = Path(workdir).resolve()
-        regex = re.compile(pattern)
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            return f"Error: invalid regex '{pattern}': {exc}"
         matches: List[str] = []
-        for root, _dirs, files_ in os.walk(dp):
+        for root, dirs, files_ in os.walk(dp):
+            dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
             for fname in files_:
                 if not fnmatch.fnmatch(fname, glob):
                     continue
                 fp = Path(root) / fname
+                if fp.suffix.lower() in BINARY_EXTS:
+                    continue
                 try:
                     lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
                 except Exception:
@@ -202,7 +211,8 @@ class InstallPackageTool(Tool):
             "required": ["package"]}
 
     def execute(self, package: str, workdir: str = ".") -> str:
-        result = subprocess.run(f"pip install {package}", shell=True, cwd=workdir, capture_output=True, text=True, timeout=300)
+        args = ["pip", "install"] + shlex.split(package)
+        result = subprocess.run(args, cwd=workdir, capture_output=True, text=True, timeout=300)
         ok = result.returncode == 0
         tail = (result.stdout + result.stderr)[-2000:]
         return f"{'Installed' if ok else 'Failed to install'} '{package}'.\n{tail}"
@@ -252,7 +262,7 @@ class GitStatusTool(Tool):
 
     def execute(self, workdir: str = ".") -> str:
         branch = _run_git(workdir, "rev-parse", "--abbrev-ref", "HEAD")
-        if "error" in branch:
+        if branch.startswith("git error"):
             branch = "(no commits yet)"
         status = _run_git(workdir, "status", "--short")
         stat = _run_git(workdir, "diff", "--stat")
@@ -293,9 +303,11 @@ class GitCommitTool(Tool):
         }, "required": ["message"]}
 
     def _stage_all(self, workdir: str) -> List[str]:
-        out = _run_git(workdir, "status", "--porcelain")
+        out = _run_git(workdir, "status", "--porcelain=v1")
         paths: List[str] = []
         for line in out.splitlines():
+            if len(line) < 4 or line.startswith("#") or line == "(clean)":
+                continue
             raw = line[3:].strip().strip('"')
             if not raw:
                 continue
@@ -308,8 +320,11 @@ class GitCommitTool(Tool):
     def execute(self, message: str, paths: Optional[List[str]] = None, workdir: str = ".") -> str:
         if not message or not message.strip():
             return "Error: a commit message is required."
-        to_stage = [p for p in (paths or []) if not _is_protected(p)]
-        if not to_stage:
+        if paths:
+            to_stage = [p for p in paths if not _is_protected(p)]
+            if not to_stage:
+                return "Error: all requested paths are protected (secrets/caches). Nothing to stage."
+        else:
             to_stage = self._stage_all(workdir)
         if not to_stage:
             return "Error: nothing to stage or commit."

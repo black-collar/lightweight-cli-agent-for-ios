@@ -258,6 +258,7 @@ class Session:
         self._build_agent()
 
     def _build_agent(self) -> None:
+        old = getattr(self, "agent", None)
         provider_name = self.cfg.settings.default_provider
         model = self.cfg.get_model(provider_name)
         api_key = self.cfg.get_key(provider_name)
@@ -300,12 +301,36 @@ class Session:
             memory=self.memory,
         )
 
+        if old is not None:
+            self.agent.history = list(old.history)
+            self.agent.mode = old.mode
+            self.agent.total_usage = dict(old.total_usage)
+            self.agent._extra_context = old._extra_context
+            self.agent._retrieved_context = old._retrieved_context
+            self.agent.code_index = old.code_index
+
         self.agent.on_permission = self._ask_permission
         self.agent.on_tool_start = self._on_tool_start
         self.agent.on_tool_end = self._on_tool_end
 
+    @staticmethod
+    def _render_args(args: dict, limit: int = 300) -> str:
+        parts = []
+        for k, v in args.items():
+            if k == "workdir":
+                continue
+            if isinstance(v, str) and len(v) > 80 and k in (
+                    "content", "instructions", "new_text", "old_text", "text"):
+                parts.append(f"{k}=<{len(v)} chars>")
+            elif isinstance(v, (dict, list)):
+                parts.append(f"{k}=<{len(v)} items>")
+            else:
+                parts.append(f"{k}={v!r}")
+        rendered = ", ".join(parts)
+        return rendered if len(rendered) <= limit else rendered[:limit] + "…"
+
     def _ask_permission(self, name: str, args: dict) -> bool:
-        rendered = ", ".join(f"{k}={v!r}" for k, v in args.items() if k != "workdir")
+        rendered = self._render_args(args)
         if self.agent.config.auto_approve:
             console.print(f"  [dim]auto-approved:[/dim] [bold]{name}[/bold]({rendered})")
             return True
@@ -326,7 +351,7 @@ class Session:
     def _on_tool_start(self, name: str, args: dict) -> None:
         if not self.verbose:
             return
-        rendered = ", ".join(f"{k}={v!r}" for k, v in args.items() if k != "workdir")
+        rendered = self._render_args(args)
         console.print(f"\n  [blue]▶[/blue] [bold]{name}[/bold]({rendered})", highlight=False)
 
     def _on_tool_end(self, name: str, result: str, args: dict) -> None:
@@ -541,11 +566,10 @@ class Session:
             if existing:
                 base_url = existing
             else:
-                base_url = Prompt.ask(
+                base_url = _ask(
                     f"  [cyan]base_url[/cyan] for [bold]{provider}[/bold] "
                     f"(e.g. https://openrouter.ai/api/v1)",
-                    console=console,
-                ).strip() or None
+                ) or None
 
         self.cfg.set_key(provider, key, base_url)
         self.cfg.set_default_provider(provider)
