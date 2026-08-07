@@ -100,6 +100,30 @@ class SkillLoadSanitizationTest(unittest.TestCase):
             self.assertIsNone(mgr.load("..%2f.."))
 
 
+class SessionNumericSelectionTest(unittest.TestCase):
+    """Sessions can be resumed/deleted by the # shown in /session list."""
+
+    def test_resolve_by_number_id_and_bounds(self):
+        with tempfile.TemporaryDirectory() as wd, tempfile.TemporaryDirectory() as home:
+            os.environ["HOME"] = home
+            try:
+                from ioscode.cli import Session
+                from ioscode.session import SessionManager
+                sess = Session(workdir=wd)
+                mgr = SessionManager(sessions_dir=Path(home, ".ioscode", "sessions"))
+                sess.sessions = mgr
+                mgr.create(wd, history=[{"role": "user", "content": "first"}])
+                mgr.create(wd, history=[{"role": "user", "content": "second"}])
+                recs = mgr.list()
+                self.assertEqual(sess._resolve_session("1")["id"], recs[0]["id"])
+                self.assertEqual(sess._resolve_session(str(len(recs)))["id"], recs[-1]["id"])
+                self.assertIsNone(sess._resolve_session("999"))
+                # pasting a full id still works
+                self.assertEqual(sess._resolve_session(recs[1]["id"])["id"], recs[1]["id"])
+            finally:
+                os.environ.pop("HOME", None)
+
+
 class PromptMarkupStripTest(unittest.TestCase):
     def test_colorless_prompt_strips_markup(self):
         from rich.console import Console

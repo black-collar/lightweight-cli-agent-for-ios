@@ -24,4 +24,4 @@ __all__ = [
     "SessionManager", "SESSION_MAX_MESSAGES",
 ]
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"

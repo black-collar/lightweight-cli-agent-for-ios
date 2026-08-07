@@ -149,7 +149,7 @@ you: create a folder called myproject and build a Flask todo app inside it
 | `/approve on\|off` | Auto-accept tool permission prompts |
 | `/skills` | List installed skills |
 | `/skill` | Manage skills: `/skill list`, `/skill install <path-or-url>`, `/skill show <name>`, `/skill remove <name>`, `/skill dir` |
-| `/session` | Manage conversations: `/session list`, `/session new`, `/session resume <id>`, `/session delete <id>` |
+| `/session` | Manage conversations: `/session list`, `/session new`, `/session resume <n>`, `/session delete <n>` (n = number from list, or paste the id) |
 | `/memory` | Show / search (`/memory search <q>`) / clear (`/memory clear`) long-term memory |
 | `/verbose [on\|off]` | Expand/collapse tool activity (same as `Ctrl+O`) |
 | `/status` | Show provider, model, mode, access, keys, tokens, index, memory, session |
@@ -283,12 +283,14 @@ so you can quit, come back later, and pick up exactly where you left off.
 ```
 /session              → list saved sessions (current one marked ← current)
 /session new          → start a fresh conversation
-/session resume <id>  → reload a past conversation and continue it
-/session delete <id>  → remove a session
+/session resume       → pick a session from an interactive numbered menu
+/session resume <n>   → resume by number shown in /session list
+/session delete <n>   → remove a session by number (or paste its id)
 ```
 
 `/status` shows the active session id. Session files keep the most recent 80 messages, so
-resuming stays light even after long chats.
+resuming stays light even after long chats. Numbers always refer to the ordering printed by
+`/session list` (most recently updated first); the full id is accepted anywhere a number is.
 
 ## Skills system
 

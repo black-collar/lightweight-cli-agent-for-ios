@@ -99,60 +99,6 @@ def print_banner() -> None:
     console.print()
 
 
-HELP_TEXT = """
-[bold]ioscode — interactive agentic REPL[/bold]
-
-[bold]Slash commands[/bold]
-  [cyan]/help[/cyan]                              Show this help
-  [cyan]/setup[/cyan]                             Run the interactive step-by-step
-                                                  configuration wizard (provider → key →
-                                                  base URL → model)
-  [cyan]/connect[/cyan] <provider> <key> [base]   Save an API key (and optional base URL).
-                                                  Any provider name is accepted —
-                                                  e.g. anthropic, openai, openrouter,
-                                                  ollama, together, groq, deepseek, custom.
-                                                  Non-Anthropic providers use the
-                                                  OpenAI-compatible API at the given base URL.
-  [cyan]/provider[/cyan] [name]                   Show or switch provider
-  [cyan]/model[/cyan] [name]                      Show or switch model for current provider
-  [cyan]/models[/cyan] [provider]                 List models offered by a provider
-                                                  (queries the provider's /v1/models
-                                                  endpoint, or returns curated list)
-  [cyan]/plan[/cyan]                              Switch to PLAN mode (read-only)
-  [cyan]/build[/cyan]                             Switch to BUILD mode (read+write+exec)
-  [cyan]/system on|off[/cyan]                     Toggle system access (write/exec tools)
-  [cyan]/approve on|off[/cyan]                    Toggle auto-approve
-  [cyan]/skills[/cyan]                            List installed skills
-  [cyan]/skill[/cyan] ...                        Manage skills
-                                                  (/skill install <path-or-url>,
-                                                  /skill show <name>,
-                                                  /skill remove <name>)
-  [cyan]/session[/cyan] ...                      Manage conversations
-                                                  (/session list, /session new,
-                                                  /session resume <id>,
-                                                  /session delete <id>)
-  [cyan]/memory[/cyan]                            Show past turns, search memory
-                                                  (/memory search <query>),
-                                                  or clear (/memory clear)
-  [cyan]/verbose[/cyan] [on|off]                 Expand tool activity in the chat
-                                                  (default: collapsed; Ctrl+O toggles)
-  [cyan]/status[/cyan]                            Show provider/model/mode/access/tokens
-  [cyan]/clear[/cyan]                             Clear conversation history
-  [cyan]/usage[/cyan]                             Print token usage
-  [cyan]/exit[/cyan] | [cyan]/quit[/cyan]         Leave the REPL
-
-Anything else you type is sent to the agent as a user message.
-
-[bold]Editing keys[/bold]
-  Tool activity is collapsed to a single dim line by default. While typing
-  at the prompt press [cyan]Ctrl+O[/cyan] to expand / collapse full details.
-  Also supported: arrows, Home/End, Ctrl+U, Ctrl+L, Ctrl+C, Ctrl+D (exit).
-
-[bold]Activation line (inside the agent's text):[/bold]
-  [cyan]ACTIVATE_SKILL:[/cyan] <skill_name>   Load that skill's instructions into context.
-"""
-
-
 KNOWN_PROVIDERS = {
     "anthropic": {
         "description": "Anthropic Claude (official API)",
@@ -366,6 +312,62 @@ class Session:
         console.print(f"[dim]verbose tool output {'ON' if self.verbose else 'OFF'}"
                       f" — press Ctrl+O to switch back[/dim]")
 
+    def show_help(self) -> None:
+        """Render /help as grouped panels instead of one flat text dump."""
+
+        def section(title: str, rows: list[tuple[str, str]]) -> None:
+            table = Table(show_header=False, box=None, padding=(0, 1))
+            table.add_column(style="bold cyan", no_wrap=True)
+            table.add_column()
+            for cmd, desc in rows:
+                table.add_row(cmd, desc)
+            console.print(Panel(table, title=title, border_style="cyan", padding=(0, 1)))
+
+        console.print(Panel.fit(
+            "Type a message and the agent will code for you. Slash commands "
+            "are grouped below by category.",
+            border_style="cyan",
+        ))
+        console.print()
+        section("Chat", [
+            ("/help", "Show this help"),
+            ("/clear", "Clear conversation history"),
+            ("/exit  /quit", "Leave the REPL"),
+        ])
+        console.print()
+        section("Modes & access", [
+            ("/plan", "PLAN mode — read-only (no writes or commands)"),
+            ("/build", "BUILD mode — full write & exec access"),
+            ("/system on|off", "Enable / disable write & exec tools"),
+            ("/approve on|off", "Auto-approve file-write / shell prompts"),
+        ])
+        console.print()
+        section("Provider & model", [
+            ("/setup", "Step-by-step configuration wizard"),
+            ("/connect <provider> <key> <base>", "Save an API key for any provider"),
+            ("/provider <name>", "Show or switch provider"),
+            ("/model <name>", "Show or switch model"),
+            ("/models <provider>", "List models a provider offers"),
+            ("/status", "Show provider, mode, session & token usage"),
+            ("/usage", "Print token usage so far"),
+        ])
+        console.print()
+        section("Sessions, memory & skills", [
+            ("/session", "list | new | resume <n> | delete <n>  (numbers = # from list)"),
+            ("/skill", "install <path-or-url> | show <name> | remove <name> | list"),
+            ("/skills", "List installed skills"),
+            ("/memory", "show | search <query> | clear"),
+        ])
+        console.print()
+        section("Editing keys", [
+            ("Ctrl+O", "Expand / collapse tool activity"),
+            ("↑/↓", "History  ·  ←/→ move cursor"),
+            ("Home/End (Ctrl+A/E)", "Jump to start / end of line"),
+            ("Ctrl+U", "Clear the line  ·  Ctrl+L clear screen"),
+            ("Ctrl+C / Ctrl+D", "Interrupt / exit (on an empty line)"),
+        ])
+        console.print()
+
     def _save_session(self) -> None:
         sid = self.session.get("id")
         if not sid:
@@ -379,21 +381,33 @@ class Session:
                           "automatically after each turn.[/dim]")
             return
         table = Table(title=f"sessions ({len(recs)})", header_style="bold cyan")
-        table.add_column("id", style="cyan")
-        table.add_column("title", max_width=46)
+        table.add_column("#", style="dim", justify="right")
+        table.add_column("id", style="cyan", max_width=22)
+        table.add_column("title", max_width=38)
         table.add_column("turns", justify="right")
         table.add_column("updated (UTC)", max_width=17)
-        for rec in recs:
+        for i, rec in enumerate(recs, 1):
             marker = "  ← current" if rec.get("id") == self.session.get("id") else ""
             table.add_row(
+                str(i),
                 rec.get("id", "?"),
-                (rec.get("title", "") or "")[:46] + marker,
+                (rec.get("title", "") or "")[:38] + marker,
                 str(rec.get("turns", 0)),
                 (rec.get("updated", "") or "")[:16],
             )
         console.print(table)
-        console.print("[dim]resume: /session resume <id>   new: /session new   "
-                      "delete: /session delete <id>[/dim]")
+        console.print("[dim]resume: /session resume <n>   new: /session new   "
+                      "delete: /session delete <n>  (n = # above, or paste the id)[/dim]")
+
+    def _resolve_session(self, key: str):
+        """Return a session record for a numeric index (from /session list) or an id."""
+        if key.isdigit():
+            recs = self.sessions.list()
+            idx = int(key)
+            if 1 <= idx <= len(recs):
+                return recs[idx - 1]
+            return None
+        return self.sessions.load(key)
 
     def show_status(self) -> None:
         table = Table(show_header=False, box=None)
@@ -460,14 +474,21 @@ class Session:
                           "is still saved — /session to list.[/green]")
             return
         if sub == "resume":
-            if len(parts) < 2:
-                console.print("[red]usage:[/red] /session resume <id>")
-                return
-            sid = parts[1]
-            rec = self.sessions.load(sid)
+            key = parts[1] if len(parts) >= 2 else ""
+            if not key:
+                recs = self.sessions.list()
+                if not recs:
+                    console.print("[dim]No saved sessions yet.[/dim]")
+                    return
+                self._list_sessions()
+                key = _pick_numbered(console, "  Select a session to resume (number)",
+                                     [str(i) for i in range(1, len(recs) + 1)],
+                                     allow_text=False)
+            rec = self._resolve_session(key)
             if not rec:
-                console.print(f"[red]Session '{sid}' not found.[/red] Use /session to list.")
+                console.print(f"[red]Session '{key}' not found.[/red] Use /session to list.")
                 return
+            sid = rec.get("id")
             self.agent.clear_history()
             self.agent.history = list(rec.get("history") or [])
             self.session = rec
@@ -477,9 +498,14 @@ class Session:
             return
         if sub == "delete":
             if len(parts) < 2:
-                console.print("[red]usage:[/red] /session delete <id>")
+                console.print("[red]usage:[/red] /session delete <n>   (n = # from /session list)")
                 return
-            sid = parts[1]
+            key = parts[1]
+            rec = self._resolve_session(key)
+            if not rec:
+                console.print(f"[red]Session '{key}' not found.[/red] Use /session to list.")
+                return
+            sid = rec.get("id")
             if self.sessions.delete(sid):
                 if sid == self.session.get("id"):
                     self.agent.clear_history()
@@ -490,7 +516,7 @@ class Session:
             return
         console.print(f"[red]unknown /session arg:[/red] {sub}.")
         console.print("[dim]usage: /session | /session list | /session new | "
-                      "/session resume <id> | /session delete <id>[/dim]")
+                      "/session resume <n> | /session delete <n>[/dim]")
 
     def cmd_skill(self, parts: list[str]) -> None:
         sub = parts[0].lower() if parts else "list"
@@ -757,8 +783,7 @@ class Session:
         if cmd in ("/exit", "/quit", "/q"):
             return False
         if cmd in ("/help", "/h", "/?"):
-            console.print(Markdown(HELP_TEXT))
-            return True
+            self.show_help(); return True
         if cmd == "/setup":
             self.setup_wizard(); return True
         if cmd == "/connect":
