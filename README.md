@@ -18,6 +18,7 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 - [Install](#install)
   - [Desktop (macOS / Linux / Windows)](#desktop)
   - [iPhone & iPad (iSH)](#iphone--ipad-ish)
+- [Uninstall](#uninstall)
 - [Quick start](#quick-start)
 - [Slash commands](#slash-commands)
 - [Connecting providers](#connecting-providers)
@@ -110,6 +111,43 @@ ioscode
 ```
 
 That's it — no binary wheels, so both the 32-bit and 64-bit iSH builds work.
+
+## Uninstall
+
+To completely remove ioscode (the binary **and** every local file it created):
+
+**1. Uninstall the package**
+
+```sh
+pip uninstall ioscode
+```
+
+If pip refuses (externally-managed environment / PEP 668), add `--break-system-packages`:
+
+```sh
+pip uninstall ioscode --break-system-packages
+```
+
+The `ioscode` command lives at `~/.local/bin/ioscode` (or `/usr/local/bin` on some iSH
+setups) and is removed by this step. If it lingers, delete it manually:
+`rm -f "$(which ioscode)"`.
+
+**2. Delete user data** (config + API keys, sessions, skills, memory)
+
+```sh
+rm -rf ~/.ioscode ~/.cli-agent
+```
+
+This erases your saved API keys (`config.json`), conversation sessions, installed skills,
+and long-term memory — the part a plain `pip uninstall` does **not** touch.
+
+**3. (Optional) remove the source checkout** if you installed from a repo copy
+
+```sh
+rm -rf <path-to-repo>
+```
+
+Note: Python itself is left untouched — this only removes ioscode.
 
 ## Quick start
 
