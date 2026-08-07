@@ -5,7 +5,7 @@
 ![Dependencies](https://img.shields.io/badge/deps-2%20pure--python%20packages-brightgreen)
 ![CI](https://github.com/black-collar/ioscode/actions/workflows/ci.yml/badge.svg)
 
-**ioscode** is a lightweight, self-contained agentic coding CLI that talks to **Anthropic**, **OpenAI**, or **any OpenAI-compatible endpoint** (OpenRouter, Ollama Cloud, Ollama, Together, Groq, DeepSeek, xAI, Mistral, or a fully custom URL). It runs an autonomous plan/build loop with real tool use — reading, writing, editing files, running shell commands, installing packages, querying git, spawning sub-agents, and recalling past sessions — all from your terminal.
+**ioscode** is a lightweight, self-contained agentic coding CLI that talks to **Anthropic**, **OpenAI**, or **any OpenAI-compatible endpoint** (OpenRouter, Ollama Cloud, Ollama, Together, Groq, DeepSeek, xAI, Mistral, or a fully custom URL). It runs an autonomous plan/build loop with real tool use — reading, writing, editing files, running shell commands, installing packages, querying git, spawning sub-agents, installing skills, and resuming past conversations — all from your terminal.
 
 Its biggest strength: **zero binary dependencies**. Every API call uses the Python standard library (`urllib`), so it installs and runs **out of the box on iPhone/iPad via the iSH app** — no SDK wheels, no Rust compilation, no fuss.
 
@@ -27,7 +27,9 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 - [Codebase search](#codebase-search)
 - [Sub-agents](#sub-agents)
 - [Long-term memory](#long-term-memory)
+- [Conversation sessions](#conversation-sessions)
 - [Skills system](#skills-system)
+- [Collapsing tool activity](#collapsing-tool-activity)
 - [Config & security](#config--security)
 - [Non-interactive mode](#non-interactive-mode)
 - [What to keep in mind](#what-to-keep-in-mind)
@@ -49,7 +51,9 @@ Its biggest strength: **zero binary dependencies**. Every API call uses the Pyth
 - **Plan / Build modes** — plan first (read-only), then build (full access).
 - **Permission gating** — every write/exec action asks for approval, or `/approve on` to auto-accept.
 - **Path sandbox** — file tools can never escape your working directory.
-- **Skills system** — teach the agent reusable procedures it saves and re-loads later.
+- **Skills system** — teach the agent reusable procedures it saves and re-loads later; install skills from opencode / Claude / OpenAI-compatible ecosystems.
+- **Conversation sessions** — every turn is saved; `/session resume` picks up a past conversation where it left off.
+- **Collapsible tool activity** — tool calls show as one dim line by default; press `Ctrl+O` (or `/verbose on`) to expand full details.
 - **Persistent config** — provider, model, and keys survive restarts in `~/.ioscode/config.json`.
 - **Interactive setup wizard** — `/setup` walks you through provider → key → URL → model step by step.
 - **Colored ASCII wordmark** — `ioscode` renders a figlet-style banner on launch.
@@ -80,11 +84,28 @@ This registers the `ioscode` command. If your system blocks pip with
 Install the [iSH app](https://apps.apple.com/app/ish-shell/id1435099001), open a shell, then:
 
 ```sh
-apk add python3 py3-pip
+# 1) First-time iSH setup — some iSH builds ship with broken/empty
+#    package repositories, so pip is missing. Reset them and install:
+rm -rf /ish
+
+cat >/etc/apk/repositories <<EOF
+https://dl-cdn.alpinelinux.org/alpine/v3.23/main
+https://dl-cdn.alpinelinux.org/alpine/v3.23/community
+EOF
+
+apk update
+apk upgrade -U
+apk add python3 py3-pip git
+python3 --version
+
+# 2) Get the code
 git clone https://github.com/black-collar/ioscode.git
 cd ioscode
-pip install -r requirements.txt
-pip install .
+
+# 3) Install (Alpine's pip blocks system-wide installs — this bypasses that)
+pip install . --break-system-packages
+
+# 4) Run it
 ioscode
 ```
 
@@ -127,8 +148,11 @@ you: create a folder called myproject and build a Flask todo app inside it
 | `/system on\|off` | Enable/disable write + exec tools globally |
 | `/approve on\|off` | Auto-accept tool permission prompts |
 | `/skills` | List installed skills |
+| `/skill` | Manage skills: `/skill list`, `/skill install <path-or-url>`, `/skill show <name>`, `/skill remove <name>`, `/skill dir` |
+| `/session` | Manage conversations: `/session list`, `/session new`, `/session resume <id>`, `/session delete <id>` |
 | `/memory` | Show / search (`/memory search <q>`) / clear (`/memory clear`) long-term memory |
-| `/status` | Show provider, model, mode, access, keys, tokens, index, memory |
+| `/verbose [on\|off]` | Expand/collapse tool activity (same as `Ctrl+O`) |
+| `/status` | Show provider, model, mode, access, keys, tokens, index, memory, session |
 | `/clear` | Reset conversation history |
 | `/usage` | Print cumulative token usage |
 | `/exit` / `/quit` | Leave the REPL |
@@ -181,12 +205,14 @@ you: /setup
 you: make a python script that prints the fibonacci sequence to 20
 
 agent:
-  ▶ write_file("fib.py", "...")
-  ✓ write_file → Wrote 210 chars to 'fib.py'.
-  ▶ run_command("python fib.py")
-  ✓ run_command → 0, 1, 1, 2, 3, 5, 8, 13, 21, 34 ... [exit code: 0]
-Done. Saved as fib.py and verified it runs.
+  ⚙ write_file fib.py ✓
+  ⚙ run_command python fib.py ✓
+  ⚙ read_file fib.py ✓
+Done. Saved as fib.py and verified it runs (0, 1, 1, 2, 3, 5, 8, ...).
 ```
+
+Tool calls are collapsed to one dim line each. Press **Ctrl+O** at any prompt to expand
+them into full `▶ name(args)` / `✓ name → result` detail, or `/verbose on`.
 
 ## Modes & permissions
 
@@ -248,6 +274,22 @@ remembers what you built before. Manage it with `/memory`:
 /memory clear         → wipe memory
 ```
 
+## Conversation sessions
+
+Sessions take memory one step further: they capture the **full conversation** (not just
+one-line summaries). Each turn is saved to `~/.ioscode/sessions/<id>.json` automatically,
+so you can quit, come back later, and pick up exactly where you left off.
+
+```
+/session              → list saved sessions (current one marked ← current)
+/session new          → start a fresh conversation
+/session resume <id>  → reload a past conversation and continue it
+/session delete <id>  → remove a session
+```
+
+`/status` shows the active session id. Session files keep the most recent 80 messages, so
+resuming stays light even after long chats.
+
 ## Skills system
 
 A *skill* is a `SKILL.md` file that packages reusable instructions. The agent can save one
@@ -258,6 +300,32 @@ ACTIVATE_SKILL: <skill_name>
 ```
 
 Skills are stored in `~/.ioscode/skills/<name>/SKILL.md` and surface in future sessions.
+
+**Installing skills from other agents.** ioscode uses the same `SKILL.md` format (a YAML
+front-matter block with `name` and `description`, plus markdown instructions) as **opencode**,
+**Anthropic Claude Code**, and **OpenAI agent skills** — so those skills install directly:
+
+```
+/skill install ~/.agents/skills/caveman              # local opencode skill dir
+/skill install ./my-skill/SKILL.md                   # local SKILL.md file
+/skill install https://raw.githubusercontent.com/<org>/<repo>/main/skills/<name>/SKILL.md
+/skill show <name>          # preview instructions
+/skill remove <name>        # uninstall
+/skill dir                  # where skills live
+```
+
+## Collapsing tool activity
+
+By default every tool call prints a **single dim line** (`⚙ write_file fib.py ✓`) so the chat
+stays clean. If you want to watch the full detail — arguments, results, streamed errors — press
+**Ctrl+O** while typing at any prompt, or run `/verbose on`:
+
+| State | Tool output |
+|---|---|
+| collapsed (default) | `⚙ write_file fib.py ✓` |
+| expanded (`Ctrl+O` / `/verbose on`) | `▶ write_file("fib.py", "...")` then `✓ write_file → Wrote 210 chars…` |
+
+The toggle applies instantly and lasts for the rest of the session.
 
 ## Config & security
 
@@ -291,6 +359,7 @@ Run a single task and exit — useful for scripts and shortcuts.
 | Problem | Fix |
 |---|---|
 | `pip install` blocked (externally-managed) | add `--break-system-packages` or use a venv (`python3 -m venv .venv`) |
+| `pip` missing on iSH / "no module named pip" | run the first-time iSH setup in the [install section](#iphone--ipad-ish) (reset `/etc/apk/repositories`, `apk update`, `apk add python3 py3-pip`) |
 | `HTTP 403: requires a subscription` | that model needs a paid plan; pick another with `/models` + `/model` |
 | `HTTP 429: session usage limit` | free-tier quota exhausted; wait for reset or upgrade |
 | `HTTP 308` redirect errors | the client follows redirects automatically while preserving your key; make sure the base URL is a `/v1`-style endpoint |
@@ -307,12 +376,15 @@ ioscode/
   tools.py        tool registry + 13 built-in tools (incl. git, index, subagent)
   index.py        BM25 codebase index (pure Python)
   memory.py       long-term memory store (~/.ioscode/memory/)
-  skills.py       SKILL.md loader/manager
+  session.py      conversation sessions (~/.ioscode/sessions/)
+  ui.py           raw-mode line editor (Ctrl+O, arrows, history)
+  skills.py       SKILL.md loader/manager + installer
   config.py       ~/.ioscode/config.json
   cli.py          Typer REPL, ASCII banner, /setup wizard, slash commands
 tests/
   test_smoke.py   offline mock-server tests (providers + agent loop)
   test_features.py tests for index, memory, git tools, sub-agents, parallelism
+  test_session.py tests for session persistence + skill installation
 requirements.txt
 setup.py
 LICENSE

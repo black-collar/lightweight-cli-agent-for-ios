@@ -13,13 +13,17 @@ Slash commands (recognized at the prompt):
   /system on|off                     Toggle system access (write/exec tools)
   /approve on|off                    Toggle auto-approve (skip y/N prompts)
   /skills                            List installed skills
+  /skill ...                         Manage skills (list/install/remove/show)
+  /session ...                       Manage conversations (list/new/resume/delete)
   /memory                            Show / search / clear long-term memory
+  /verbose on|off                    Expand / collapse tool activity (or Ctrl+O)
   /status                            Show provider/model/mode/access/tokens
   /clear                             Clear conversation history
   /usage                             Print token usage so far
   /exit | /quit                      Leave the REPL
 
 Anything else typed at the prompt is sent to the agent as a user message.
+Tool activity is collapsed by default; press Ctrl+O while typing to expand it.
 """
 
 from __future__ import annotations
@@ -40,6 +44,8 @@ from .agent import Agent, AgentConfig, Mode
 from .config import ConfigStore, KNOWN_MODELS
 from .memory import MemoryStore
 from .providers import ProviderError, get_provider as build_provider, list_models_for
+from .session import SESSION_MAX_MESSAGES, SessionManager
+from .ui import read_line
 from . import __version__
 
 console = Console()
@@ -117,15 +123,30 @@ HELP_TEXT = """
   [cyan]/system on|off[/cyan]                     Toggle system access (write/exec tools)
   [cyan]/approve on|off[/cyan]                    Toggle auto-approve
   [cyan]/skills[/cyan]                            List installed skills
+  [cyan]/skill[/cyan] ...                        Manage skills
+                                                  (/skill install <path-or-url>,
+                                                  /skill show <name>,
+                                                  /skill remove <name>)
+  [cyan]/session[/cyan] ...                      Manage conversations
+                                                  (/session list, /session new,
+                                                  /session resume <id>,
+                                                  /session delete <id>)
   [cyan]/memory[/cyan]                            Show past turns, search memory
                                                   (/memory search <query>),
                                                   or clear (/memory clear)
+  [cyan]/verbose[/cyan] [on|off]                 Expand tool activity in the chat
+                                                  (default: collapsed; Ctrl+O toggles)
   [cyan]/status[/cyan]                            Show provider/model/mode/access/tokens
   [cyan]/clear[/cyan]                             Clear conversation history
   [cyan]/usage[/cyan]                             Print token usage
   [cyan]/exit[/cyan] | [cyan]/quit[/cyan]         Leave the REPL
 
 Anything else you type is sent to the agent as a user message.
+
+[bold]Editing keys[/bold]
+  Tool activity is collapsed to a single dim line by default. While typing
+  at the prompt press [cyan]Ctrl+O[/cyan] to expand / collapse full details.
+  Also supported: arrows, Home/End, Ctrl+U, Ctrl+L, Ctrl+C, Ctrl+D (exit).
 
 [bold]Activation line (inside the agent's text):[/bold]
   [cyan]ACTIVATE_SKILL:[/cyan] <skill_name>   Load that skill's instructions into context.
@@ -230,6 +251,10 @@ class Session:
     def __init__(self, workdir: str) -> None:
         self.workdir = workdir
         self.cfg = ConfigStore()
+        self.sessions = SessionManager()
+        self.session = self.sessions.create(self.workdir)
+        self.verbose = False
+        self._input_history: list[str] = []
         self._build_agent()
 
     def _build_agent(self) -> None:
@@ -291,14 +316,59 @@ class Session:
         )
 
     @staticmethod
-    def _on_tool_start(name: str, args: dict) -> None:
+    def _brief_tool(name: str, args: dict) -> str:
+        for key in ("path", "command", "query", "package", "message", "task", "pattern", "name"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return f"{name} {value.replace(chr(10), ' ').strip()[:40]}"
+        return name
+
+    def _on_tool_start(self, name: str, args: dict) -> None:
+        if not self.verbose:
+            return
         rendered = ", ".join(f"{k}={v!r}" for k, v in args.items() if k != "workdir")
         console.print(f"\n  [blue]▶[/blue] [bold]{name}[/bold]({rendered})", highlight=False)
 
-    @staticmethod
-    def _on_tool_end(name: str, result: str) -> None:
+    def _on_tool_end(self, name: str, result: str, args: dict) -> None:
+        if not self.verbose:
+            console.print(f"  [dim]⚙ {self._brief_tool(name, args)} ✓[/dim]", highlight=False)
+            return
         snippet = result if len(result) <= 400 else result[:400] + "\n  …[truncated]"
         console.print(f"  [green]✓[/green] {name} →\n{snippet}", highlight=False)
+
+    def _toggle_verbose(self) -> None:
+        self.verbose = not self.verbose
+        console.print(f"[dim]verbose tool output {'ON' if self.verbose else 'OFF'}"
+                      f" — press Ctrl+O to switch back[/dim]")
+
+    def _save_session(self) -> None:
+        sid = self.session.get("id")
+        if not sid:
+            return
+        self.session = self.sessions.update(sid, self.agent.history, self.workdir)
+
+    def _list_sessions(self) -> None:
+        recs = self.sessions.list()
+        if not recs:
+            console.print("[dim]No saved sessions yet. Your conversation is saved "
+                          "automatically after each turn.[/dim]")
+            return
+        table = Table(title=f"sessions ({len(recs)})", header_style="bold cyan")
+        table.add_column("id", style="cyan")
+        table.add_column("title", max_width=46)
+        table.add_column("turns", justify="right")
+        table.add_column("updated (UTC)", max_width=17)
+        for rec in recs:
+            marker = "  ← current" if rec.get("id") == self.session.get("id") else ""
+            table.add_row(
+                rec.get("id", "?"),
+                (rec.get("title", "") or "")[:46] + marker,
+                str(rec.get("turns", 0)),
+                (rec.get("updated", "") or "")[:16],
+            )
+        console.print(table)
+        console.print("[dim]resume: /session resume <id>   new: /session new   "
+                      "delete: /session delete <id>[/dim]")
 
     def show_status(self) -> None:
         table = Table(show_header=False, box=None)
@@ -310,6 +380,7 @@ class Session:
         table.add_row("system access", "ON" if self.agent.config.system_access else "OFF")
         table.add_row("auto-approve", "ON" if self.agent.config.auto_approve else "OFF")
         table.add_row("working dir", self.workdir)
+        table.add_row("session", f"{self.session.get('id', '-')} ({self.session.get('turns', 0)} turns)")
         u = self.agent.total_usage
         table.add_row("tokens in/out", f"{u.get('input', 0)} / {u.get('output', 0)}")
         if self.agent.code_index is not None:
@@ -351,6 +422,105 @@ class Session:
         for e in self.memory.recent(3):
             console.print(f"  [cyan][{e.get('ts', '?')}][/cyan] {e.get('query', '')[:120]}")
         console.print("[dim]usage: /memory | /memory search <query> | /memory clear[/dim]")
+
+    def cmd_session(self, parts: list[str]) -> None:
+        sub = parts[0].lower() if parts else "list"
+        if sub in ("list", "ls"):
+            self._list_sessions()
+            return
+        if sub == "new":
+            self.agent.clear_history()
+            self.session = self.sessions.create(self.workdir)
+            console.print("[green]Started a fresh session. Your previous conversation "
+                          "is still saved — /session to list.[/green]")
+            return
+        if sub == "resume":
+            if len(parts) < 2:
+                console.print("[red]usage:[/red] /session resume <id>")
+                return
+            sid = parts[1]
+            rec = self.sessions.load(sid)
+            if not rec:
+                console.print(f"[red]Session '{sid}' not found.[/red] Use /session to list.")
+                return
+            self.agent.clear_history()
+            self.agent.history = list(rec.get("history") or [])
+            self.session = rec
+            console.print(f"[green]Resumed [bold]{sid}[/bold] — {rec.get('title', '')} "
+                          f"({len(self.agent.history)} messages in context).[/green]")
+            console.print("[dim]Continue as usual; every turn is saved to this session.[/dim]")
+            return
+        if sub == "delete":
+            if len(parts) < 2:
+                console.print("[red]usage:[/red] /session delete <id>")
+                return
+            sid = parts[1]
+            if self.sessions.delete(sid):
+                if sid == self.session.get("id"):
+                    self.agent.clear_history()
+                    self.session = self.sessions.create(self.workdir)
+                console.print(f"[green]Deleted session {sid}.[/green]")
+            else:
+                console.print(f"[red]Session '{sid}' not found.[/red]")
+            return
+        console.print(f"[red]unknown /session arg:[/red] {sub}.")
+        console.print("[dim]usage: /session | /session list | /session new | "
+                      "/session resume <id> | /session delete <id>[/dim]")
+
+    def cmd_skill(self, parts: list[str]) -> None:
+        sub = parts[0].lower() if parts else "list"
+        if sub in ("list", "ls"):
+            self.show_skills()
+            return
+        if sub == "install":
+            if len(parts) < 2:
+                console.print("[red]usage:[/red] /skill install <path-or-url>")
+                console.print("[dim]examples:[/dim]")
+                console.print("  /skill install ~/.agents/skills/caveman")
+                console.print("  /skill install ./my-skill/SKILL.md")
+                console.print("  /skill install https://raw.githubusercontent.com/org/repo/main/skills/foo/SKILL.md")
+                return
+            source = " ".join(parts[1:])
+            console.print(f"[dim]Installing skill from {source}…[/dim]")
+            msg = self.agent.skills.install(source)
+            if msg.lower().startswith(("error", "fetch")):
+                console.print(f"[red]{msg}[/red]")
+            else:
+                console.print(f"[green]{msg}[/green]")
+            return
+        if sub in ("remove", "delete", "rm"):
+            if len(parts) < 2:
+                console.print("[red]usage:[/red] /skill remove <name>")
+                return
+            console.print(self.agent.skills.delete_skill(parts[1]))
+            return
+        if sub == "show":
+            if len(parts) < 2:
+                console.print("[red]usage:[/red] /skill show <name>")
+                return
+            skill = self.agent.skills.load(parts[1])
+            if not skill:
+                console.print(f"[red]Skill '{parts[1]}' not found.[/red]")
+                return
+            console.print(Panel(Markdown(skill.instructions),
+                                title=f"skill: {skill.name}",
+                                subtitle=skill.description or None,
+                                border_style="cyan"))
+            return
+        if sub == "dir":
+            console.print(str(self.agent.skills.dir))
+            return
+        console.print(f"[red]unknown /skill arg:[/red] {sub}.")
+        console.print("[dim]usage: /skill | /skill list | /skill install <path-or-url> | "
+                      "/skill show <name> | /skill remove <name> | /skill dir[/dim]")
+
+    def cmd_verbose(self, parts: list[str]) -> None:
+        if not parts or parts[0] not in ("on", "off"):
+            self.verbose = not self.verbose
+        else:
+            self.verbose = parts[0] == "on"
+        console.print(f"[green]verbose tool output {'ON' if self.verbose else 'OFF'}[/green]")
+        console.print("[dim]press Ctrl+O at any prompt to toggle quickly[/dim]")
 
     def cmd_connect(self, parts: list[str]) -> None:
         if len(parts) < 2:
@@ -585,12 +755,19 @@ class Session:
             self.cmd_toggle(args, "approve"); return True
         if cmd == "/skills":
             self.show_skills(); return True
+        if cmd == "/skill":
+            self.cmd_skill(args); return True
+        if cmd == "/session":
+            self.cmd_session(args); return True
         if cmd == "/memory":
             self.cmd_memory(args); return True
+        if cmd == "/verbose":
+            self.cmd_verbose(args); return True
         if cmd == "/status":
             self.show_status(); return True
         if cmd == "/clear":
-            self.agent.clear_history(); console.print("[dim]history cleared[/dim]"); return True
+            self.agent.clear_history(); self._save_session()
+            console.print("[dim]history cleared[/dim]"); return True
         if cmd == "/usage":
             console.print(self.agent.usage_report()); return True
 
@@ -604,10 +781,15 @@ class Session:
 
         while True:
             try:
-                line = Prompt.ask("[bold green]you[/bold green]")
+                line = read_line("[bold green]you[/bold green] ", console,
+                                 history=self._input_history,
+                                 on_ctrl_o=self._toggle_verbose)
             except (EOFError, KeyboardInterrupt):
                 console.print("\n[dim]bye.[/dim]")
                 return
+
+            if line.strip():
+                self._input_history.append(line.strip())
 
             verdict = self.handle_command(line)
             if verdict is False:
@@ -626,6 +808,8 @@ class Session:
                 console.print("\n[yellow]interrupted[/yellow]")
             except Exception as exc:
                 _friendly_error(exc)
+            finally:
+                self._save_session()
 
 
 @app.command()
@@ -681,6 +865,8 @@ def main(
         except Exception as exc:
             _friendly_error(exc)
             raise typer.Exit(code=1)
+        finally:
+            session._save_session()
         return
 
     session.run()

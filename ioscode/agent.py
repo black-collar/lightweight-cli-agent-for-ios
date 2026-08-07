@@ -101,7 +101,7 @@ class Agent:
 
         self.on_text: Callable[[str], None] = lambda s: print(s, end="", flush=True)
         self.on_tool_start: Callable[[str, Dict], None] = lambda n, a: None
-        self.on_tool_end: Callable[[str, str], None] = lambda n, r: None
+        self.on_tool_end: Callable[[str, str, Dict], None] = lambda n, r, a: None
         self.on_permission: Callable[[str, Dict], bool] = lambda n, a: True
 
         self._extra_context: str = ""
@@ -279,19 +279,19 @@ class Agent:
 
         if tool is None:
             result = f"Error: tool '{tc.name}' does not exist."
-            self.on_tool_end(tc.name, result)
+            self.on_tool_end(tc.name, result, tc.arguments)
             return result
 
         if tool.write and not self.config.system_access:
             result = "Blocked: system access is currently disabled (use /system on to enable)."
-            self.on_tool_end(tc.name, result)
+            self.on_tool_end(tc.name, result, tc.arguments)
             return result
 
         if tool.write and not self.config.auto_approve:
             allowed = self.on_permission(tc.name, tc.arguments)
             if not allowed:
                 result = "Permission denied by user."
-                self.on_tool_end(tc.name, result)
+                self.on_tool_end(tc.name, result, tc.arguments)
                 return result
 
         kwargs = dict(tc.arguments)
@@ -305,7 +305,7 @@ class Agent:
             kwargs["parent_agent"] = self
 
         result = self.registry.execute(tc.name, kwargs)
-        self.on_tool_end(tc.name, result)
+        self.on_tool_end(tc.name, result, tc.arguments)
         return result
 
     def _is_parallel_safe(self, tc: ToolCall) -> bool:

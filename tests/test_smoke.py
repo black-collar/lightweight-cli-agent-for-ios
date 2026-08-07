@@ -117,7 +117,7 @@ class SmokeTest(unittest.TestCase):
                           workdir=workdir, provider=provider)
             events = []
             agent.on_tool_start = lambda name, args: events.append(("start", name))
-            agent.on_tool_end = lambda name, result: events.append(("end", name))
+            agent.on_tool_end = lambda name, result, args: events.append(("end", name))
             result = agent.run("write a greeting file")
             self.assertIn("done", result)
             self.assertEqual(events, [("start", "write_file"), ("end", "write_file")])

@@ -11,6 +11,7 @@ from .skills import SkillManager
 from .config import ConfigStore, AgentSettings, KNOWN_MODELS
 from .index import BM25, CodeIndex, build_index
 from .memory import MemoryStore
+from .session import SessionManager, SESSION_MAX_MESSAGES
 
 __all__ = [
     "Agent", "AgentConfig", "Mode",
@@ -20,6 +21,7 @@ __all__ = [
     "ConfigStore", "AgentSettings", "KNOWN_MODELS",
     "BM25", "CodeIndex", "build_index",
     "MemoryStore",
+    "SessionManager", "SESSION_MAX_MESSAGES",
 ]
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"

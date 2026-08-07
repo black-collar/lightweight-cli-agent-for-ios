@@ -145,7 +145,7 @@ class _HttpMixin:
     """Raw urllib HTTP client - no SDK, no binary wheels, works anywhere
     (including 32-bit iSH on iPad)."""
 
-    _user_agent = "ioscode/2.0.1"
+    _user_agent = "ioscode/2.1.0"
     _timeout = 180
 
     def _request(self, method: str, url: str, headers: Dict[str, str],
